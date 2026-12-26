@@ -1,0 +1,2448 @@
+const crypto = require("crypto");
+const express = require("express");
+const { Pool } = require("pg");
+const path = require("path");
+require("dotenv").config();
+const { dispatchReceiptsForTicket } = require("./receipt-dispatch");
+const { createAuth } = require("./auth");
+const teaching = require("./teaching");
+const { registerSchoolRoutes } = require("./schools");
+const { registerLedgerRoutes } = require("./ledger");
+const { sslFor } = require("./db-ssl");
+
+const PORT = Number(process.env.PORT) || 3000;
+const DATABASE_URL = process.env.DATABASE_URL;
+const WEBHOOK_SECRET = process.env.MONIEPOINT_WEBHOOK_SECRET || "";
+const ADMIN_API_KEY = (process.env.ADMIN_API_KEY || "").trim();
+const TENANT_BASE_DOMAIN = (process.env.TENANT_BASE_DOMAIN || "").trim().toLowerCase().replace(/^\.+|\.+$/g, "");
+const LOCAL_DEFAULT_SCHOOL_ID = /^[1-9]\d*$/.test(process.env.LOCAL_DEFAULT_SCHOOL_ID || "")
+  ? process.env.LOCAL_DEFAULT_SCHOOL_ID
+  : "1";
+const MAX_AGE_SECONDS = Number(process.env.WEBHOOK_MAX_AGE_SECONDS) || 300;
+
+if (!DATABASE_URL) {
+  console.error("Missing DATABASE_URL in .env");
+  process.exit(1);
+}
+
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  ssl: sslFor(DATABASE_URL),
+});
+
+const app = express();
+const dashboardClients = new Map();
+
+async function logWebhookDelivery({ schoolId, eventType = null, paymentReference = null, outcome, httpStatus, detail = null }) {
+  try {
+    await ensureWebhookDeliveryLog();
+    await pool.query(
+      `INSERT INTO webhook_delivery_log
+       (school_id, event_type, payment_reference, outcome, http_status, detail)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [schoolId, eventType, paymentReference, outcome, httpStatus, detail]
+    );
+  } catch (err) {
+    console.error("Webhook delivery log failed", { code: err.code || "unknown" });
+  }
+}
+
+function notifyDashboard(schoolId) {
+  const payload = `data: ${JSON.stringify({ refreshedAt: new Date().toISOString() })}\n\n`;
+  for (const [response, clientSchoolId] of dashboardClients) {
+    if (String(clientSchoolId) === String(schoolId)) response.write(payload);
+  }
+}
+
+function timingSafeEqualHex(provided, expected) {
+  if (typeof provided !== "string" || typeof expected !== "string") return false;
+  const cleanProvided = provided.trim().toLowerCase().replace(/^sha(?:256|512)=/, "");
+  const cleanExpected = expected.trim().toLowerCase();
+  if (
+    !/^[a-f0-9]+$/.test(cleanProvided) ||
+    cleanProvided.length !== cleanExpected.length ||
+    cleanProvided.length === 0
+  ) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(cleanProvided, "hex"), Buffer.from(cleanExpected, "hex"));
+  } catch {
+    return false;
+  }
+}
+
+function timingSafeEqualText(provided, expected) {
+  if (typeof provided !== "string" || typeof expected !== "string") return false;
+  const providedBytes = Buffer.from(provided, "utf8");
+  const expectedBytes = Buffer.from(expected, "utf8");
+  if (providedBytes.length !== expectedBytes.length || providedBytes.length === 0) return false;
+  return crypto.timingSafeEqual(providedBytes, expectedBytes);
+}
+
+function computeSignature(secret, rawBody, algorithm, timestampStr = "") {
+  const signedInput = timestampStr
+    ? Buffer.concat([Buffer.from(`${timestampStr}.`, "utf8"), rawBody])
+    : rawBody;
+  return crypto.createHmac(algorithm, secret).update(signedInput).digest("hex");
+}
+
+function verifyMoniepointRequest(req, rawBody, secret = WEBHOOK_SECRET) {
+  if (!secret || secret === "replace_with_your_moniepoint_webhook_secret") {
+    return { ok: false, header: "monnify-signature", format: "hmac-sha512-raw-body", reason: "secret-not-configured" };
+  }
+
+  if (!Buffer.isBuffer(rawBody)) {
+    return { ok: false, header: "content-type", format: "raw-body", reason: "raw-body-not-captured" };
+  }
+
+  // Moniepoint POS / terminal webhooks (Settings > POS App Developers > Webhooks).
+  // Signature = base64(HMAC-SHA256(secret, `${webhook-id}__${webhook-timestamp}__${rawBody}`)).
+  const moniepointSignature = req.header("moniepoint-webhook-signature") || "";
+  if (moniepointSignature) {
+    const format = "moniepoint-hmac-sha256-base64";
+    const webhookId = req.header("moniepoint-webhook-id") || "";
+    const webhookTimestamp = req.header("moniepoint-webhook-timestamp") || "";
+    if (!webhookId || !webhookTimestamp) {
+      return { ok: false, header: "moniepoint-webhook-signature", format, reason: "webhook-id-or-timestamp-missing" };
+    }
+    // No age check here: Moniepoint retries failed deliveries with backoff and the timestamp is the
+    // creation time, so a strict window would reject legitimate retries. Idempotency covers replays.
+    const signedInput = Buffer.concat([Buffer.from(`${webhookId}__${webhookTimestamp}__`, "utf8"), rawBody]);
+    const expected = crypto.createHmac("sha256", secret).update(signedInput).digest("base64");
+    return timingSafeEqualText(moniepointSignature.trim(), expected)
+      ? { ok: true, header: "moniepoint-webhook-signature", format, webhookId }
+      : { ok: false, header: "moniepoint-webhook-signature", format, reason: "signature-mismatch" };
+  }
+
+  const monnifySignature = req.header("monnify-signature") || "";
+  if (monnifySignature) {
+    const format = "hmac-sha512-raw-body";
+    const expected = computeSignature(secret, rawBody, "sha512");
+    return timingSafeEqualHex(monnifySignature, expected)
+      ? { ok: true, header: "monnify-signature", format }
+      : { ok: false, header: "monnify-signature", format, reason: "signature-mismatch" };
+  }
+
+  const signatureHeaderName = ["x-moniepoint-signature", "x-signature", "signature"].find((name) => req.header(name));
+  if (!signatureHeaderName) {
+    return {
+      ok: false,
+      header: "monnify-signature|x-moniepoint-signature|x-signature|signature",
+      format: "hmac-sha512-raw-body or timestamped-hmac-sha256",
+      reason: "signature-header-missing",
+    };
+  }
+
+  const signature = req.header(signatureHeaderName);
+  const tsHeader = req.header("x-timestamp") || req.header("x-moniepoint-timestamp") || req.header("timestamp") || "";
+  if (!tsHeader) {
+    return {
+      ok: false,
+      header: signatureHeaderName,
+      format: "timestamped-hmac-sha256",
+      reason: "timestamp-header-missing",
+    };
+  }
+
+  const tsNum = Number(tsHeader);
+  if (!Number.isFinite(tsNum)) {
+    return { ok: false, header: signatureHeaderName, format: "timestamped-hmac-sha256", reason: "timestamp-invalid" };
+  }
+
+  // Normalize millisecond timestamps if a caller sends 13-digit epoch ms
+  const tsSec = tsNum > 1e12 ? Math.floor(tsNum / 1000) : Math.floor(tsNum);
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  if (Math.abs(nowSec - tsSec) > MAX_AGE_SECONDS) {
+    return { ok: false, header: signatureHeaderName, format: "timestamped-hmac-sha256", reason: "timestamp-stale" };
+  }
+
+  const expectedWithTs = computeSignature(secret, rawBody, "sha256", String(tsHeader).trim());
+  const expectedRawOnly = computeSignature(secret, rawBody, "sha256");
+
+  if (timingSafeEqualHex(signature, expectedWithTs)) {
+    return { ok: true, header: signatureHeaderName, format: "timestamped-hmac-sha256" };
+  }
+  if (timingSafeEqualHex(signature, expectedRawOnly)) {
+    return { ok: true, header: signatureHeaderName, format: "hmac-sha256-raw-body" };
+  }
+  return { ok: false, header: signatureHeaderName, format: "timestamped-hmac-sha256 or hmac-sha256-raw-body", reason: "signature-mismatch" };
+}
+
+function extractPaymentEvent(parsed, webhookId = "") {
+  const eventData = parsed.eventData || parsed.data || parsed;
+  const eventType = parsed.eventType || eventData.eventType || "";
+  const paymentStatus = eventData.paymentStatus || parsed.paymentStatus || "";
+
+  // Moniepoint POS payloads look like { eventType: "V1_POS_..._TRANSACTION", data: { amount (kobo),
+  // terminalSerial, transactionStatus, responseCode, transactionReference, merchantReference, ... } }
+  const isPosEvent =
+    !parsed.eventData &&
+    Boolean(parsed.data) &&
+    typeof parsed.data === "object" &&
+    ("terminalSerial" in parsed.data || "transactionStatus" in parsed.data || "retrievalReferenceNumber" in parsed.data);
+
+  let reference =
+    eventData.transactionReference ||
+    parsed.transactionReference ||
+    eventData.eventReference ||
+    parsed.eventReference ||
+    eventData.paymentReference ||
+    parsed.paymentReference ||
+    eventData.reference ||
+    parsed.reference;
+
+  if (isPosEvent) {
+    // transactionReference "may be empty" per Moniepoint; fall back so the event is never dropped.
+    reference =
+      eventData.transactionReference ||
+      eventData.merchantReference ||
+      (webhookId ? `MPWH-${webhookId}` : "");
+  }
+
+  return { eventData, eventType, paymentStatus, reference, isPosEvent };
+}
+
+function isPosSuccess(eventData) {
+  const code = String(eventData.responseCode ?? "").trim();
+  if (code) return code === "00";
+  const status = String(eventData.transactionStatus ?? "").trim().toUpperCase();
+  return ["SUCCESS", "SUCCESSFUL", "APPROVED", "COMPLETED", "PAID"].includes(status);
+}
+
+// DIAGNOSTIC ONLY - never used to authorise a request. When a signature is rejected, this tries the
+// common signing schemes with our secret and reports which (if any) matches, so a wrong scheme can be
+// told apart from a wrong secret. It returns labels only, never the secret or the signature.
+function diagnoseSignature(req, rawBody, secret = WEBHOOK_SECRET) {
+  const names = ["moniepoint-webhook-signature", "monnify-signature", "x-moniepoint-signature", "x-signature", "signature"];
+  const headerName = names.find((n) => req.header(n));
+  if (!headerName) return "no-signature-header-sent";
+  if (!secret || !Buffer.isBuffer(rawBody)) return "secret-or-body-unavailable";
+
+  const provided = req.header(headerName).trim().replace(/^sha(?:256|512)=/i, "");
+  const id = req.header("moniepoint-webhook-id") || "";
+  const ts =
+    req.header("moniepoint-webhook-timestamp") ||
+    req.header("x-moniepoint-timestamp") ||
+    req.header("x-timestamp") ||
+    req.header("timestamp") ||
+    "";
+  const body = rawBody.toString("utf8");
+  const inputs = {
+    body,
+    "timestamp.body": `${ts}.${body}`,
+    "id__timestamp__body": `${id}__${ts}__${body}`,
+    "id.timestamp.body": `${id}.${ts}.${body}`,
+  };
+  for (const algo of ["sha256", "sha512"]) {
+    for (const enc of ["hex", "base64"]) {
+      for (const [label, input] of Object.entries(inputs)) {
+        const digest = crypto.createHmac(algo, secret).update(input).digest(enc);
+        const same = enc === "hex" ? digest === provided.toLowerCase() : digest === provided;
+        if (same) return `header=${headerName}; matches ${algo}-${enc} over ${label}`;
+      }
+    }
+  }
+  return `header=${headerName}; no known scheme matched (the secret set for this school is probably not the one that signed this request)`;
+}
+
+// Records every request that reaches the webhook URL BEFORE any decision is made, so a delivery can
+// never silently disappear. Signature values are never stored; the body is truncated.
+async function captureInbound(req, rawBody, check, diagnosis) {
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS webhook_capture (
+        id BIGSERIAL PRIMARY KEY,
+        school_id BIGINT NOT NULL REFERENCES schools(id),
+        received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        method TEXT,
+        path TEXT,
+        ip TEXT,
+        header_names TEXT,
+        headers_seen JSONB,
+        body_bytes INTEGER,
+        body_preview TEXT,
+        verified BOOLEAN,
+        reason TEXT,
+        diagnosis TEXT
+      )
+    `);
+    const keep = [
+      "content-type",
+      "content-length",
+      "user-agent",
+      "moniepoint-webhook-id",
+      "moniepoint-webhook-timestamp",
+      "x-forwarded-for",
+      "x-forwarded-host",
+    ];
+    const headersSeen = {};
+    for (const k of keep) if (req.headers[k]) headersSeen[k] = req.headers[k];
+    await pool.query(
+      `INSERT INTO webhook_capture
+         (school_id, method, path, ip, header_names, headers_seen, body_bytes, body_preview, verified, reason, diagnosis)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)`,
+      [
+        req.schoolId,
+        req.method,
+        req.originalUrl,
+        req.ip || null,
+        Object.keys(req.headers).join(","),
+        JSON.stringify(headersSeen),
+        Buffer.isBuffer(rawBody) ? rawBody.length : null,
+        Buffer.isBuffer(rawBody) ? rawBody.toString("utf8").slice(0, 8000) : null,
+        Boolean(check && check.ok),
+        check && check.reason ? check.reason : null,
+        diagnosis || null,
+      ]
+    );
+    await pool.query(
+      `DELETE FROM webhook_capture
+       WHERE school_id = $1 AND id NOT IN (
+         SELECT id FROM webhook_capture WHERE school_id = $1 ORDER BY id DESC LIMIT 500
+       )`,
+      [req.schoolId]
+    );
+  } catch (err) {
+    console.error("Webhook capture failed", { code: err.code || "unknown", message: err.message });
+  }
+}
+
+function requireAdminKey(req, res, next) {
+  const provided = getProvidedAdminKey(req);
+  if (!provided) return res.status(401).json({ error: "Unauthorized" });
+  if (!req.schoolSlug || !req.schoolId) return res.status(404).json({ error: "School tenant not found" });
+
+  const storedHash = String(req.schoolAdminApiKeyHash || "").trim();
+  if (storedHash) {
+    const expectedHash = storedHash.replace(/^sha256[:$]/i, "");
+    const providedHash = crypto.createHash("sha256").update(provided, "utf8").digest("hex");
+    if (!timingSafeEqualHex(providedHash, expectedHash)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    return next();
+  }
+
+  const localHost = isLocalHost(req.headers.host);
+  if (
+    process.env.NODE_ENV !== "production" &&
+    localHost &&
+    req.schoolSlug === "default" &&
+    ADMIN_API_KEY &&
+    timingSafeEqualText(provided, ADMIN_API_KEY)
+  ) {
+    return next();
+  }
+  return res.status(403).json({ error: "Forbidden" });
+}
+
+function requirePlatformAdminKey(req, res, next) {
+  const provided = getProvidedAdminKey(req);
+  if (!provided) return res.status(401).json({ error: "Unauthorized" });
+  if (!ADMIN_API_KEY || !timingSafeEqualText(provided, ADMIN_API_KEY)) {
+    return res.status(403).json({ error: "Forbidden" });
+  }
+  return next();
+}
+
+function getProvidedAdminKey(req) {
+  const authorization = req.header("authorization") || "";
+  const bearerMatch = authorization.match(/^Bearer\s+(.+)$/i);
+  const adminHeader = req.header("x-admin-key") || req.header("x-admin-api-key") || "";
+  return (adminHeader || (bearerMatch && bearerMatch[1]) || "").trim();
+}
+
+function normalizeHost(host) {
+  const value = String(host || "").trim().toLowerCase();
+  if (!value || /[\/?#@\s]/.test(value)) return "";
+  if (value.startsWith("[")) {
+    const closingBracket = value.indexOf("]");
+    return closingBracket > 0 ? value.slice(0, closingBracket + 1) : "";
+  }
+  return value.replace(/:\d+$/, "").replace(/\.$/, "");
+}
+
+function isLocalHost(host) {
+  return new Set(["localhost", "127.0.0.1", "[::1]"]).has(normalizeHost(host));
+}
+
+// Render sets RENDER_EXTERNAL_HOSTNAME; DEFAULT_SCHOOL_HOSTS adds any other address of the first school.
+function defaultSchoolHosts() {
+  return new Set(`${process.env.DEFAULT_SCHOOL_HOSTS || ""},${process.env.RENDER_EXTERNAL_HOSTNAME || ""}`
+    .split(",").map(normalizeHost).filter(Boolean));
+}
+
+function parseSchoolSlug(host) {
+  const hostname = normalizeHost(host);
+  if (!hostname) return null;
+  const baseDomain = normalizeHost(TENANT_BASE_DOMAIN);
+  if (baseDomain && hostname.endsWith(`.${baseDomain}`)) {
+    const slug = hostname.slice(0, -(baseDomain.length + 1));
+    return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(slug) ? slug : null;
+  }
+  if (process.env.NODE_ENV !== "production" && isLocalHost(hostname)) return "default";
+  if (defaultSchoolHosts().has(hostname)) return "default";
+  return null;
+}
+
+function tenantIdSql(req) {
+  const id = String(req.schoolId || "");
+  if (!/^[1-9]\d*$/.test(id)) throw new Error("Resolved school id is invalid");
+  return id;
+}
+
+async function resolveSchoolTenant(req, res, next) {
+  // A school's sign-in page at /school/<slug> sends its slug. Every credential is still checked against that school.
+  const sent = req.headers["x-school-slug"];
+  const slug = sent !== undefined
+    ? (/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(String(sent)) ? String(sent) : null)
+    : parseSchoolSlug(req.headers.host);
+  if (!slug) return res.status(404).json({ error: "School tenant not found" });
+  req.schoolSlug = slug;
+
+  const providedKey = getProvidedAdminKey(req);
+  const localDefaultFallback = process.env.NODE_ENV !== "production" &&
+    isLocalHost(req.headers.host) &&
+    slug === "default" &&
+    Boolean(ADMIN_API_KEY);
+  const localWithoutCredential = process.env.NODE_ENV !== "production" &&
+    isLocalHost(req.headers.host) &&
+    slug === "default" &&
+    !providedKey;
+
+  if (localDefaultFallback || localWithoutCredential) {
+    req.schoolId = LOCAL_DEFAULT_SCHOOL_ID;
+    req.schoolName = "EDUBASE Default School";
+    req.schoolAdminApiKeyHash = "";
+    return next();
+  }
+
+  try {
+    const { rows } = await pool.query(
+      "SELECT id, slug, name, admin_api_key_hash, webhook_secret FROM schools WHERE slug = $1 AND status = 'active'",
+      [slug]
+    );
+    if (!rows.length) return res.status(404).json({ error: "School tenant not found" });
+    req.schoolId = rows[0].id;
+    req.schoolName = rows[0].name;
+    req.schoolAdminApiKeyHash = rows[0].admin_api_key_hash;
+    req.schoolWebhookSecret = rows[0].webhook_secret || "";
+    return next();
+  } catch (err) {
+    console.error("School tenant resolution failed", { code: err.code || "unknown" });
+    return res.status(500).json({ error: "Unable to resolve school tenant" });
+  }
+}
+
+let cachedTicketTable = null;
+let cachedTicketColumns = null;
+
+async function resolveTicketTable() {
+  if (cachedTicketTable && cachedTicketColumns) {
+    return { table: cachedTicketTable, columns: cachedTicketColumns };
+  }
+
+  const candidateTables = ["payment_tickets", "tickets", "webhook_tickets"];
+  for (const tbl of candidateTables) {
+    const res = await pool.query(
+      `SELECT column_name
+       FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = $1`,
+      [tbl]
+    );
+    if (res.rows.length > 0) {
+      cachedTicketTable = tbl;
+      cachedTicketColumns = new Set(res.rows.map((r) => r.column_name));
+      return { table: tbl, columns: cachedTicketColumns };
+    }
+  }
+
+  throw new Error(
+    "No ticket table found in public schema (expected payment_tickets or tickets). Check schema.sql."
+  );
+}
+
+function pickCol(columns, candidates) {
+  for (const name of candidates) {
+    if (columns.has(name)) return name;
+  }
+  return null;
+}
+
+async function insertTicketIdempotent({ schoolId, reference, amount, currency, payerName, payerEmail, rawPayload }) {
+  const { table, columns } = await resolveTicketTable();
+
+  if (!columns.has("school_id")) {
+    throw new Error(`Table "${table}" is missing the required school_id tenant column.`);
+  }
+  const refCol = pickCol(columns, ["payment_reference", "transaction_reference", "reference", "tx_ref"]);
+  const amtCol = pickCol(columns, ["amount_paid", "amount", "amount_kobo", "amount_ngn"]);
+  const currCol = pickCol(columns, ["currency"]);
+  const nameCol = pickCol(columns, ["payer_name", "customer_name", "student_name"]);
+  const emailCol = pickCol(columns, ["payer_email", "customer_email", "email"]);
+  const rawCol = pickCol(columns, ["raw_payload", "payload", "event_data", "metadata"]);
+  const statusCol = pickCol(columns, ["status", "ticket_status", "issuance_status"]);
+
+  if (!refCol) {
+    throw new Error(`Table "${table}" is missing a reference column (e.g. payment_reference or reference).`);
+  }
+
+  const insertCols = ["school_id", refCol];
+  const values = [schoolId, reference];
+
+  if (amtCol && amount !== undefined && amount !== null) {
+    insertCols.push(amtCol);
+    values.push(amount);
+  }
+  if (currCol && currency) {
+    insertCols.push(currCol);
+    values.push(currency);
+  }
+  if (nameCol && payerName) {
+    insertCols.push(nameCol);
+    values.push(payerName);
+  }
+  if (emailCol && payerEmail) {
+    insertCols.push(emailCol);
+    values.push(payerEmail);
+  }
+  if (rawCol) {
+    insertCols.push(rawCol);
+    values.push(typeof rawPayload === "string" ? rawPayload : JSON.stringify(rawPayload));
+  }
+  if (statusCol) {
+    insertCols.push(statusCol);
+    values.push("PAID_UNISSUED");
+  }
+
+  const placeholders = insertCols.map((_, idx) => `$${idx + 1}`).join(", ");
+  const colList = insertCols.map((c) => `"${c}"`).join(", ");
+
+  const insertSql = `
+    INSERT INTO "${table}" (${colList})
+    VALUES (${placeholders})
+    ON CONFLICT ("${refCol}") DO NOTHING
+    RETURNING *
+  `;
+
+  const inserted = await pool.query(insertSql, values);
+  if (inserted.rows.length > 0) {
+    return { duplicate: false, ticket: inserted.rows[0] };
+  }
+
+  const existing = await pool.query(
+    `SELECT * FROM "${table}" WHERE "${refCol}" = $1 AND school_id = $2 LIMIT 1`,
+    [reference, schoolId]
+  );
+  return {
+    duplicate: true,
+    ticket: existing.rows[0] || null,
+    crossTenantReferenceConflict: existing.rows.length === 0,
+  };
+}
+
+// Health check
+app.get("/health", async (req, res) => {
+  try {
+    await pool.query("SELECT 1");
+    res.json({ status: "ok", database: "connected" });
+  } catch (err) {
+    res.status(500).json({ status: "error", database: "disconnected", message: err.message });
+  }
+});
+
+// Shows in the server console whenever ANYTHING hits a webhook URL. If this never prints while the
+// bank says it is sending, the request is not reaching this machine (URL / tunnel / firewall problem).
+app.set("trust proxy", 1);
+app.use("/webhooks", resolveSchoolTenant);
+app.use("/webhooks", (req, res, next) => {
+  console.info("Webhook request arrived", {
+    method: req.method,
+    path: req.originalUrl,
+    ip: req.ip,
+    userAgent: req.header("user-agent") || "",
+    headerNames: Object.keys(req.headers),
+  });
+  next();
+});
+
+// Open this URL in a browser (from your phone, on mobile data) to confirm the public URL reaches the server.
+app.get("/webhooks/moniepoint", (req, res) => {
+  res.status(200).json({ status: "ok", message: "Webhook endpoint reachable. Deliveries must be POST." });
+});
+
+// Raw body route for Moniepoint webhook verification
+app.post(
+  "/webhooks/moniepoint",
+  express.raw({ type: "*/*", limit: "2mb" }),
+  async (req, res) => {
+    let eventType = "unknown";
+    try {
+      if (!Buffer.isBuffer(req.body)) {
+        await logWebhookDelivery({ schoolId: req.schoolId, outcome: "rejected", httpStatus: 400, detail: "raw-body-not-captured" });
+        return res.status(400).json({ error: "Raw request body was not captured" });
+      }
+
+      const rawBody = req.body;
+      // A school uses its own secret. Only the default school falls back to the server-wide one.
+      const secret = req.schoolWebhookSecret || (req.schoolSlug === "default" ? WEBHOOK_SECRET : "");
+      const check = verifyMoniepointRequest(req, rawBody, secret);
+      const diagnosis = check.ok ? null : diagnoseSignature(req, rawBody, secret);
+      await captureInbound(req, rawBody, check, diagnosis);
+      if (!check.ok) {
+        console.warn("Webhook authentication rejected", {
+          header: check.header,
+          format: check.format,
+          reason: check.reason,
+          diagnosis,
+        });
+        // Header NAMES only (never values) so a mismatch between what the sender sends and what we expect is visible.
+        await logWebhookDelivery({
+          schoolId: req.schoolId,
+          outcome: "rejected",
+          httpStatus: 401,
+          detail: `${check.reason}; ${diagnosis}; headers=${Object.keys(req.headers).join(",")}`.slice(0, 500),
+        });
+        return res.status(401).json({ error: "Unauthorized" });
+      }
+
+      let parsed;
+      try {
+        parsed = JSON.parse(rawBody.toString("utf8"));
+      } catch {
+        await logWebhookDelivery({ schoolId: req.schoolId, outcome: "rejected", httpStatus: 400, detail: "invalid-json" });
+        return res.status(400).json({ error: "Invalid JSON payload" });
+      }
+
+      const {
+        eventData,
+        eventType: parsedEventType,
+        paymentStatus,
+        reference,
+        isPosEvent,
+      } = extractPaymentEvent(parsed, check.webhookId);
+      eventType = String(parsedEventType).trim().toUpperCase();
+
+      if (isPosEvent) {
+        // POS event types vary (e.g. V1_POS_AIRTIME_TRANSACTION), so judge success from the transaction itself.
+        if (!isPosSuccess(eventData)) {
+          await logWebhookDelivery({
+            schoolId: req.schoolId,
+            eventType,
+            paymentReference: reference ? String(reference) : null,
+            outcome: "ignored",
+            httpStatus: 200,
+            detail: `pos-not-successful (status=${eventData.transactionStatus ?? "n/a"}, code=${eventData.responseCode ?? "n/a"})`,
+          });
+          console.info("Webhook event ignored", { eventType, reason: "pos-not-successful" });
+          return res.status(200).json({ status: "ignored", reason: "transaction_not_successful" });
+        }
+      } else {
+        const successfulEventTypes = new Set([
+          "SUCCESSFUL_TRANSACTION",
+          "COMPLETED_OFFLINE_PAYMENT",
+          "COMPLETED_OFFLINE_PAYMENTS",
+        ]);
+        if (!successfulEventTypes.has(eventType)) {
+          await logWebhookDelivery({ schoolId: req.schoolId, eventType, outcome: "ignored", httpStatus: 200, detail: `unsupported-event: ${eventType || "missing"}` });
+          console.info("Webhook event ignored", { eventType: eventType || "missing", reason: "unsupported-event" });
+          return res.status(200).json({ status: "ignored", reason: "unsupported_event" });
+        }
+      }
+
+      if (paymentStatus && String(paymentStatus).trim().toUpperCase() !== "PAID") {
+        await logWebhookDelivery({ schoolId: req.schoolId, eventType, paymentReference: reference ? String(reference) : null, outcome: "ignored", httpStatus: 200, detail: "payment-not-paid" });
+        console.info("Webhook event ignored", { eventType, reason: "payment-not-paid" });
+        return res.status(200).json({ status: "ignored", reason: "payment_not_paid" });
+      }
+
+      if (!reference) {
+        await logWebhookDelivery({ schoolId: req.schoolId, eventType, outcome: "rejected", httpStatus: 400, detail: "missing-reference" });
+        return res.status(400).json({ error: "Missing payment reference in payload" });
+      }
+
+      // Moniepoint POS amounts are integers in kobo; Monnify amounts are already in naira.
+      const amount = isPosEvent
+        ? Number(eventData.amount || 0) / 100
+        : eventData.amountPaid ?? eventData.amount ?? parsed.amountPaid ?? parsed.amount ?? 0;
+      const currency = eventData.currency || parsed.currency || "NGN";
+      const payerName = eventData.customer?.name || eventData.payerName || null;
+      const payerEmail = eventData.customer?.email || eventData.payerEmail || null;
+
+      const result = await insertTicketIdempotent({
+        schoolId: req.schoolId,
+        reference: String(reference),
+        amount,
+        currency,
+        payerName,
+        payerEmail,
+        rawPayload: parsed,
+      });
+
+      console.info("Webhook payment persisted", {
+        eventType,
+        reference: String(reference),
+        signatureHeader: check.header,
+        signatureFormat: check.format,
+        duplicate: result.duplicate,
+      });
+
+      await logWebhookDelivery({
+        schoolId: req.schoolId,
+        eventType,
+        paymentReference: String(reference),
+        outcome: result.crossTenantReferenceConflict
+          ? "reference-conflict"
+          : result.duplicate ? "duplicate" : "ticket-created",
+        httpStatus: result.crossTenantReferenceConflict ? 409 : 200,
+      });
+
+      if (result.duplicate) {
+        if (result.crossTenantReferenceConflict) {
+          return res.status(409).json({ error: "Payment reference conflicts with an existing ticket" });
+        }
+        notifyDashboard(req.schoolId);
+        return res.status(200).json({
+          status: "duplicate_ignored",
+          reference: String(reference),
+          ticket: result.ticket,
+        });
+      }
+
+      if (result.ticket) {
+        try {
+          const dispatches = await dispatchReceiptsForTicket({ pool, ticket: result.ticket });
+          console.info("Receipt dispatch attempts recorded", {
+            reference: String(reference),
+            count: dispatches.length,
+            statuses: dispatches.map((dispatch) => dispatch.status),
+          });
+        } catch (err) {
+          console.error("Receipt dispatch setup failed", { code: err.code || "unknown" });
+        }
+      }
+
+      notifyDashboard(req.schoolId);
+      return res.status(200).json({
+        status: "ticket_created",
+        reference: String(reference),
+        ticket: result.ticket,
+      });
+    } catch (err) {
+      console.error("Webhook processing failed", { eventType, code: err.code || "unknown", message: err.message });
+      await logWebhookDelivery({ schoolId: req.schoolId, eventType, outcome: "error", httpStatus: 500, detail: `${err.code || "unknown"}: ${err.message}`.slice(0, 300) });
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  }
+);
+
+// JSON middleware for any non-webhook routes
+app.use(express.json());
+
+const auth = createAuth({ pool, requireAdminKey, requirePlatformAdminKey });
+
+// Sign-in routes sit before the dashboard guard.
+app.post("/api/auth/login", resolveSchoolTenant, auth.login);
+app.post("/api/auth/logout", auth.logout);
+// One box for owners and developers. The platform key opens the developer area; a school's key opens that school.
+app.post("/api/auth/key-login", (req, res, next) => {
+  const key = typeof req.body?.key === "string" ? req.body.key.trim() : "";
+  if (!key || key.length > 300) return res.status(400).json({ error: "Enter your key" });
+  if (!auth.allowKeyAttempt(req)) return res.status(429).json({ error: "Too many attempts. Try again in 15 minutes." });
+  if (ADMIN_API_KEY && timingSafeEqualText(key, ADMIN_API_KEY)) return auth.platformLogin(req, res);
+  req.headers["x-admin-key"] = key;
+  return next();
+}, resolveSchoolTenant, requireAdminKey, auth.schoolKeyLogin);
+app.get("/api/auth/me", resolveSchoolTenant, (req, res, next) => {
+  if (!req.header("x-session-token")) {
+    return requireAdminKey(req, res, () => res.json({ actor: { role: "owner", staffId: null, name: "Admin key" }, school: req.schoolName }));
+  }
+  req.originalUrl = "/api/dashboard/school";
+  return auth.requireAuth(req, res, () => res.json({ actor: req.actor, school: req.schoolName }));
+});
+
+// Each school's own sign-in page, e.g. /school/riverside. Unknown schools show the page, which then says so on sign-in.
+app.get("/school/:slug", (req, res) => {
+  if (!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(req.params.slug)) return res.status(404).send("Not found");
+  return res.sendFile(path.join(FRONTEND_DIR, "login.html"));
+});
+
+registerSchoolRoutes(app, { pool, requirePlatformAdminKey: auth.requirePlatform });
+app.get("/platform/me", auth.requirePlatform, (req, res) => res.json({ actor: req.actor }));
+
+// Resolve each host tenant, then check the admin key or staff session and role.
+app.use("/api/dashboard", resolveSchoolTenant, auth.requireAuth);
+app.post("/api/dashboard/staff/:id/password", auth.setPassword);
+registerLedgerRoutes(app, { pool });
+
+const STAFF_ROLES = new Set(["owner", "admin", "bursar", "storekeeper", "teacher"]);
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function isObjectBody(body) {
+  return body !== null && typeof body === "object" && !Array.isArray(body);
+}
+
+function requiredProfileText(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function optionalProfileText(value) {
+  if (value === undefined || value === null) return { valid: true, value: null };
+  if (typeof value !== "string") return { valid: false, value: null };
+  return { valid: true, value: value.trim() || null };
+}
+
+function optionalProfileId(value) {
+  if (value === undefined || value === null || value === "") return { valid: true, value: null };
+  const id = Number(value);
+  return Number.isSafeInteger(id) && id > 0
+    ? { valid: true, value: id }
+    : { valid: false, value: null };
+}
+
+function validOptionalEmail(value) {
+  return value === null || value === undefined || value === "" || (typeof value === "string" && EMAIL_PATTERN.test(value));
+}
+
+function hasUnexpectedFields(body, allowedFields) {
+  return Object.keys(body).some((field) => !allowedFields.has(field));
+}
+
+function handleProfileWriteError(res, error, action) {
+  if (error.code === "23505") return res.status(409).json({ error: "A profile with that code or admission number already exists" });
+  if (error.code === "23503") return res.status(400).json({ error: "A referenced class, student, or staff profile does not exist" });
+  console.error(`${action} failed`, { code: error.code || "unknown" });
+  return res.status(500).json({ error: action });
+}
+
+app.get("/api/dashboard/classes", async (req, res) => {
+  try {
+    const scope = await teacherScope(req);
+    const only = scope ? ` AND id IN (${[...scope.classIds].filter((i) => /^\d+$/.test(i)).join(",") || "0"})` : "";
+    const { rows } = await pool.query(
+      `SELECT id, name, level, section, created_at
+       FROM classes WHERE school_id = ${tenantIdSql(req)}${only}
+       ORDER BY level, name, section NULLS FIRST, id`
+    );
+    return res.json({ classes: rows });
+  } catch (err) {
+    return handleProfileWriteError(res, err, "Failed to load classes");
+  }
+});
+
+const { cleanSignInPage, publicSignInPage } = require("./signin-page");
+
+// Public: the sign-in page of the school whose address was used. Display settings only.
+app.get("/api/school-page", resolveSchoolTenant, async (req, res) => {
+  try {
+    const { rows } = await pool.query("SELECT name, sign_in_page FROM schools WHERE id = $1", [req.schoolId]);
+    return res.json(publicSignInPage(rows[0]?.name || req.schoolName || "EDUBASE", rows[0]?.sign_in_page));
+  } catch (err) {
+    console.error("Sign-in page failed", { code: err.code || "unknown" });
+    return res.status(500).json({ error: "Unable to load the sign-in page" });
+  }
+});
+
+app.get("/api/dashboard/sign-in-page", async (req, res) => {
+  try {
+    const { rows } = await pool.query(`SELECT sign_in_page FROM schools WHERE id = $1`, [tenantIdSql(req)]);
+    return res.json({ settings: publicSignInPage("", rows[0]?.sign_in_page) });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to load the sign-in page");
+  }
+});
+
+app.post("/api/dashboard/sign-in-page", async (req, res) => {
+  const cleaned = cleanSignInPage(req.body);
+  if (cleaned.error) return res.status(400).json({ error: cleaned.error });
+  try {
+    const { rows } = await pool.query(
+      `UPDATE schools SET sign_in_page = $1::jsonb, updated_at = NOW() WHERE id = $2 RETURNING sign_in_page`,
+      [JSON.stringify(cleaned.value), tenantIdSql(req)]
+    );
+    if (!rows.length) return res.status(404).json({ error: "School not found" });
+    return res.json({ settings: publicSignInPage("", rows[0].sign_in_page) });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to save the sign-in page");
+  }
+});
+
+app.get("/api/dashboard/school", (req, res) => {
+  return res.json({
+    school: {
+      id: req.schoolId,
+      slug: req.schoolSlug,
+      name: req.schoolName,
+    },
+  });
+});
+
+app.post("/api/dashboard/classes", async (req, res) => {
+  const body = req.body;
+  const allowedFields = new Set(["name", "level", "section"]);
+  if (!isObjectBody(body) || hasUnexpectedFields(body, allowedFields)) {
+    return res.status(400).json({ error: "Invalid class fields" });
+  }
+  const name = requiredProfileText(body.name);
+  const level = requiredProfileText(body.level);
+  const section = optionalProfileText(body.section);
+  if (!name || !level || !section.valid) {
+    return res.status(400).json({ error: "Class name and level are required; section must be text" });
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO classes (name, level, section, school_id)
+       VALUES ($1, $2, $3, ${tenantIdSql(req)})
+       RETURNING id, name, level, section, created_at`,
+      [name, level, section.value]
+    );
+    return res.status(201).json({ class: rows[0] });
+  } catch (err) {
+    return handleProfileWriteError(res, err, "Failed to create class");
+  }
+});
+
+app.get("/api/dashboard/students", async (req, res) => {
+  try {
+    const scope = await teacherScope(req);
+    const only = scope ? ` AND s.current_class_id IN (${[...scope.classIds].filter((i) => /^\d+$/.test(i)).join(",") || "0"})` : "";
+    const { rows } = await pool.query(
+      `SELECT s.*, c.name AS current_class_name, c.level AS current_class_level, c.section AS current_class_section
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.current_class_id AND c.school_id = s.school_id
+       WHERE s.school_id = ${tenantIdSql(req)}${only}
+       ORDER BY s.last_name, s.first_name, s.admission_number`
+    );
+    if (scope) {
+      for (const row of rows) for (const key of Object.keys(row)) if (key.startsWith("guardian_")) delete row[key];
+    }
+    return res.json({ students: rows });
+  } catch (err) {
+    return handleProfileWriteError(res, err, "Failed to load students");
+  }
+});
+
+app.post("/api/dashboard/students", async (req, res) => {
+  const body = req.body;
+  const allowedFields = new Set([
+    "admission_number", "first_name", "last_name", "current_class_id",
+    "guardian_name", "guardian_phone", "guardian_email", "status",
+  ]);
+  if (!isObjectBody(body) || hasUnexpectedFields(body, allowedFields)) {
+    return res.status(400).json({ error: "Invalid student fields" });
+  }
+  const admissionNumber = requiredProfileText(body.admission_number);
+  const firstName = requiredProfileText(body.first_name);
+  const lastName = requiredProfileText(body.last_name);
+  const classId = optionalProfileId(body.current_class_id);
+  const guardianName = optionalProfileText(body.guardian_name);
+  const guardianPhone = optionalProfileText(body.guardian_phone);
+  const guardianEmail = optionalProfileText(body.guardian_email);
+  const status = body.status === undefined ? "active" : requiredProfileText(body.status);
+  if (
+    !admissionNumber || !firstName || !lastName || !classId.valid ||
+    !guardianName.valid || !guardianPhone.valid || !guardianEmail.valid ||
+    !validOptionalEmail(guardianEmail.value) || !status
+  ) {
+    return res.status(400).json({ error: "Admission number, first name, and last name are required; check optional fields" });
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO students
+        (admission_number, first_name, last_name, current_class_id, guardian_name, guardian_phone, guardian_email, status, school_id)
+       SELECT $1, $2, $3, $4, $5, $6, $7, $8, ${tenantIdSql(req)}
+       WHERE $4::BIGINT IS NULL OR EXISTS (
+         SELECT 1 FROM classes WHERE id = $4 AND school_id = ${tenantIdSql(req)}
+       )
+       RETURNING *`,
+      [
+        admissionNumber,
+        firstName,
+        lastName,
+        classId.value,
+        guardianName.value,
+        guardianPhone.value,
+        guardianEmail.value,
+        status,
+      ]
+    );
+    if (!rows.length) return res.status(404).json({ error: "Class not found" });
+    return res.status(201).json({ student: rows[0] });
+  } catch (err) {
+    return handleProfileWriteError(res, err, "Failed to create student");
+  }
+});
+
+app.patch("/api/dashboard/students", async (req, res) => {
+  const body = req.body;
+  const fields = new Set([
+    "id", "admission_number", "first_name", "last_name", "current_class_id",
+    "guardian_name", "guardian_phone", "guardian_email", "status",
+  ]);
+  if (!isObjectBody(body) || hasUnexpectedFields(body, fields)) {
+    return res.status(400).json({ error: "Invalid student fields" });
+  }
+  const id = optionalProfileId(body.id);
+  if (!id.valid || id.value === null) return res.status(400).json({ error: "A valid student id is required" });
+
+  const updates = [];
+  const values = [];
+  for (const field of ["admission_number", "first_name", "last_name", "status"]) {
+    if (!Object.prototype.hasOwnProperty.call(body, field)) continue;
+    const value = requiredProfileText(body[field]);
+    if (!value) return res.status(400).json({ error: `${field} must be a non-empty string` });
+    updates.push(`${field} = $${values.length + 1}`);
+    values.push(value);
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "current_class_id")) {
+    const value = optionalProfileId(body.current_class_id);
+    if (!value.valid) return res.status(400).json({ error: "current_class_id must be a positive id or null" });
+    updates.push(`current_class_id = $${values.length + 1}`);
+    values.push(value.value);
+  }
+  for (const field of ["guardian_name", "guardian_phone", "guardian_email"]) {
+    if (!Object.prototype.hasOwnProperty.call(body, field)) continue;
+    const value = optionalProfileText(body[field]);
+    if (!value.valid || (field === "guardian_email" && !validOptionalEmail(value.value))) {
+      return res.status(400).json({ error: `${field} is invalid` });
+    }
+    updates.push(`${field} = $${values.length + 1}`);
+    values.push(value.value);
+  }
+  if (!updates.length) return res.status(400).json({ error: "At least one student field must be provided" });
+  let classCondition = "";
+  const classUpdate = updates.find((assignment) => assignment.startsWith("current_class_id = "));
+  if (classUpdate) {
+    const classParameter = Number(classUpdate.match(/\$(\d+)$/)[1]);
+    if (values[classParameter - 1] !== null) {
+      classCondition = ` AND EXISTS (SELECT 1 FROM classes WHERE id = $${classParameter} AND school_id = ${tenantIdSql(req)})`;
+    }
+  }
+  values.push(id.value);
+
+  try {
+    const { rows } = await pool.query(
+      `UPDATE students SET ${updates.join(", ")}, updated_at = NOW()
+       WHERE id = $${values.length} AND school_id = ${tenantIdSql(req)}${classCondition}
+       RETURNING *`,
+      values
+    );
+    if (!rows.length) return res.status(404).json({ error: "Student not found" });
+    return res.json({ student: rows[0] });
+  } catch (err) {
+    return handleProfileWriteError(res, err, "Failed to update student");
+  }
+});
+
+app.get("/api/dashboard/students/:id", async (req, res) => {
+  const id = optionalProfileId(req.params.id);
+  if (!id.valid || id.value === null) return res.status(400).json({ error: "Invalid student id" });
+
+  try {
+    const studentResult = await pool.query(
+      `SELECT s.*, c.name AS current_class_name, c.level AS current_class_level, c.section AS current_class_section
+       FROM students s
+       LEFT JOIN classes c ON c.id = s.current_class_id AND c.school_id = s.school_id
+       WHERE s.id = $1 AND s.school_id = ${tenantIdSql(req)}`,
+      [id.value]
+    );
+    if (!studentResult.rows.length) return res.status(404).json({ error: "Student not found" });
+    const [ledgerResult, issuanceResult] = await Promise.all([
+      pool.query(`SELECT * FROM ledger_entries WHERE student_id = $1 AND school_id = ${tenantIdSql(req)} ORDER BY created_at DESC, id DESC`, [id.value]),
+      pool.query(`SELECT * FROM store_issuances WHERE student_id = $1 AND school_id = ${tenantIdSql(req)} ORDER BY issued_at DESC, id DESC`, [id.value]),
+    ]);
+    return res.json({
+      student: studentResult.rows[0],
+      ledger_entries: ledgerResult.rows,
+      store_issuances: issuanceResult.rows,
+    });
+  } catch (err) {
+    return handleProfileWriteError(res, err, "Failed to load student profile");
+  }
+});
+
+app.get("/api/dashboard/staff", async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, staff_code, first_name, last_name, role, email, phone, status, created_at, updated_at,
+              (password_hash IS NOT NULL) AS has_login
+       FROM staff WHERE school_id = ${tenantIdSql(req)}
+       ORDER BY last_name, first_name, staff_code`
+    );
+    // Only owners and admins see everyone's contact details.
+    const seesAll = ["owner", "admin"].includes(req.actor.role);
+    return res.json({ staff: seesAll ? rows : rows.filter((row) => String(row.id) === String(req.actor.staffId)) });
+  } catch (err) {
+    return handleProfileWriteError(res, err, "Failed to load staff");
+  }
+});
+
+app.post("/api/dashboard/staff", async (req, res) => {
+  const body = req.body;
+  const allowedFields = new Set(["staff_code", "first_name", "last_name", "role", "email", "phone", "status"]);
+  if (!isObjectBody(body) || hasUnexpectedFields(body, allowedFields)) {
+    return res.status(400).json({ error: "Invalid staff fields" });
+  }
+  const staffCode = requiredProfileText(body.staff_code);
+  const firstName = requiredProfileText(body.first_name);
+  const lastName = requiredProfileText(body.last_name);
+  const role = requiredProfileText(body.role);
+  const email = optionalProfileText(body.email);
+  const phone = optionalProfileText(body.phone);
+  const status = body.status === undefined ? "active" : requiredProfileText(body.status);
+  if (
+    !staffCode || !firstName || !lastName || !role || !STAFF_ROLES.has(role) ||
+    !email.valid || !validOptionalEmail(email.value) || !phone.valid || !status
+  ) {
+    return res.status(400).json({ error: "Staff code, first name, last name, and a valid role are required; check optional fields" });
+  }
+
+  if (req.actor.role !== "owner" && role === "owner") {
+    return res.status(403).json({ error: "Only an owner can add an owner", code: "role_forbidden" });
+  }
+
+  try {
+    // TCH01 and tch01 are the same code.
+    const sameCode = await pool.query(
+      "SELECT 1 FROM staff WHERE school_id = $1 AND lower(staff_code) = lower($2)", [req.schoolId, staffCode]);
+    if (sameCode.rows.length) return res.status(409).json({ error: "That staff code is already used in this school" });
+    const { rows } = await pool.query(
+      `INSERT INTO staff (staff_code, first_name, last_name, role, email, phone, status, school_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, ${tenantIdSql(req)})
+       RETURNING id, staff_code, first_name, last_name, role, email, phone, status, created_at, updated_at`,
+      [staffCode, firstName, lastName, role, email.value, phone.value, status]
+    );
+    return res.status(201).json({ staff: rows[0] });
+  } catch (err) {
+    return handleProfileWriteError(res, err, "Failed to create staff");
+  }
+});
+
+app.patch("/api/dashboard/staff", async (req, res) => {
+  const body = req.body;
+  const fields = new Set(["id", "staff_code", "first_name", "last_name", "role", "email", "phone", "status"]);
+  if (!isObjectBody(body) || hasUnexpectedFields(body, fields)) {
+    return res.status(400).json({ error: "Invalid staff fields" });
+  }
+  const id = optionalProfileId(body.id);
+  if (!id.valid || id.value === null) return res.status(400).json({ error: "A valid staff id is required" });
+
+  const updates = [];
+  const values = [];
+  for (const field of ["staff_code", "first_name", "last_name", "role", "status"]) {
+    if (!Object.prototype.hasOwnProperty.call(body, field)) continue;
+    const value = requiredProfileText(body[field]);
+    if (!value || (field === "role" && !STAFF_ROLES.has(value))) {
+      return res.status(400).json({ error: `${field} is invalid` });
+    }
+    updates.push(`${field} = $${values.length + 1}`);
+    values.push(value);
+  }
+  for (const field of ["email", "phone"]) {
+    if (!Object.prototype.hasOwnProperty.call(body, field)) continue;
+    const value = optionalProfileText(body[field]);
+    if (!value.valid || (field === "email" && !validOptionalEmail(value.value))) {
+      return res.status(400).json({ error: `${field} is invalid` });
+    }
+    updates.push(`${field} = $${values.length + 1}`);
+    values.push(value.value);
+  }
+  if (!updates.length) return res.status(400).json({ error: "At least one staff field must be provided" });
+  values.push(id.value);
+  // An admin may not promote anyone to owner, or change an owner.
+  let ownerGuard = "";
+  if (req.actor.role !== "owner") {
+    if (body.role === "owner") return res.status(403).json({ error: "Only an owner can make an owner", code: "role_forbidden" });
+    ownerGuard = " AND role <> 'owner'";
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `UPDATE staff SET ${updates.join(", ")}, updated_at = NOW()
+       WHERE id = $${values.length} AND school_id = ${tenantIdSql(req)}${ownerGuard}
+       RETURNING id, staff_code, first_name, last_name, role, email, phone, status, created_at, updated_at`,
+      values
+    );
+    if (!rows.length) return res.status(404).json({ error: "Staff member not found" });
+    return res.json({ staff: rows[0] });
+  } catch (err) {
+    return handleProfileWriteError(res, err, "Failed to update staff");
+  }
+});
+
+const ASSESSMENT_TYPES = new Set(["ca", "test", "exam"]);
+
+async function teacherScope(req) {
+  return teaching.scopeFor(pool, req);
+}
+
+// SQL fragment limiting rows to what a teacher handles; "" for everyone else.
+function teacherAssessmentFilter(scope, classCol, subjectCol) {
+  if (!scope) return "";
+  const forms = [...scope.formClasses].filter((id) => /^\d+$/.test(id));
+  const pairs = [...scope.pairs].map((p) => p.split(":")).filter(([c, sId]) => /^\d+$/.test(c) && /^\d+$/.test(sId));
+  const parts = [];
+  if (forms.length) parts.push(`${classCol} IN (${forms.join(",")})`);
+  for (const [c, sId] of pairs) parts.push(`(${classCol} = ${c} AND ${subjectCol} = ${sId})`);
+  return ` AND (${parts.length ? parts.join(" OR ") : "FALSE"})`;
+}
+
+function notAssigned(res) {
+  return res.status(403).json({ error: "You are not assigned to that class or subject", code: "not_assigned" });
+}
+
+function handleAcademicError(res, error, action) {
+  if (error.code === "23505") return res.status(409).json({ error: "Duplicate academic record" });
+  if (error.code === "23503") return res.status(400).json({ error: "A referenced academic record does not exist" });
+  if (error.code === "23514" || error.code === "22P02") return res.status(400).json({ error: "Academic record validation failed" });
+  console.error(`${action} failed`, { code: error.code || "unknown" });
+  return res.status(500).json({ error: action });
+}
+
+function requiredAcademicId(value) {
+  const parsed = optionalProfileId(value);
+  return parsed.valid && parsed.value !== null ? parsed.value : null;
+}
+
+function validAcademicScore(value) {
+  if (value === undefined || value === null || String(value).trim() === "") return null;
+  const score = Number(value);
+  return Number.isFinite(score) ? score : null;
+}
+
+app.get("/api/dashboard/subjects", async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, name, code, created_at FROM subjects
+       WHERE school_id = ${tenantIdSql(req)} ORDER BY name, code`
+    );
+    return res.json({ subjects: rows });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to load subjects");
+  }
+});
+
+app.post("/api/dashboard/subjects", async (req, res) => {
+  const body = req.body;
+  if (!isObjectBody(body) || hasUnexpectedFields(body, new Set(["name", "code"]))) {
+    return res.status(400).json({ error: "Invalid subject fields" });
+  }
+  const name = requiredProfileText(body.name);
+  const code = requiredProfileText(body.code);
+  if (!name || !code) return res.status(400).json({ error: "Subject name and code are required" });
+
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO subjects (name, code, school_id)
+       VALUES ($1, $2, ${tenantIdSql(req)}) RETURNING id, name, code, created_at`,
+      [name, code]
+    );
+    return res.status(201).json({ subject: rows[0] });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to create subject");
+  }
+});
+
+app.get("/api/dashboard/sessions", async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, session_name, term, is_current, created_at FROM academic_sessions
+       WHERE school_id = ${tenantIdSql(req)}
+       ORDER BY is_current DESC, created_at DESC`
+    );
+    return res.json({ sessions: rows });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to load academic sessions");
+  }
+});
+
+app.post("/api/dashboard/sessions", async (req, res) => {
+  const body = req.body;
+  if (!isObjectBody(body) || hasUnexpectedFields(body, new Set(["session_name", "term", "is_current"]))) {
+    return res.status(400).json({ error: "Invalid academic session fields" });
+  }
+  const sessionName = requiredProfileText(body.session_name);
+  const term = requiredProfileText(body.term);
+  const isCurrent = body.is_current === undefined ? false : body.is_current;
+  if (!sessionName || !term || typeof isCurrent !== "boolean") {
+    return res.status(400).json({ error: "Session name and term are required; is_current must be boolean" });
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO academic_sessions (session_name, term, is_current, school_id)
+       VALUES ($1, $2, $3, ${tenantIdSql(req)})
+       RETURNING id, session_name, term, is_current, created_at`,
+      [sessionName, term, isCurrent]
+    );
+    return res.status(201).json({ session: rows[0] });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to create academic session");
+  }
+});
+
+app.get("/api/dashboard/my-assignments", async (req, res) => {
+  try {
+    if (req.actor.role !== "teacher") return res.json({ unrestricted: true, assignments: [] });
+    const assignments = await teaching.loadAssignments(pool, req.schoolId, req.actor.staffId);
+    return res.json({ unrestricted: false, assignments, traits: teaching.TRAITS });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to load assignments");
+  }
+});
+
+app.get("/api/dashboard/teaching-assignments", async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT ta.id, ta.staff_id, ta.class_id, c.name AS class_name, ta.subject_id, sub.name AS subject_name
+       FROM teaching_assignments ta
+       JOIN classes c ON c.id = ta.class_id AND c.school_id = ta.school_id
+       LEFT JOIN subjects sub ON sub.id = ta.subject_id AND sub.school_id = ta.school_id
+       WHERE ta.school_id = ${tenantIdSql(req)}
+       ORDER BY ta.staff_id, c.level, c.name, sub.name NULLS FIRST`
+    );
+    return res.json({ assignments: rows });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to load teaching assignments");
+  }
+});
+
+app.post("/api/dashboard/teaching-assignments", async (req, res) => {
+  const body = req.body;
+  if (!isObjectBody(body) || hasUnexpectedFields(body, new Set(["staff_id", "class_id", "subject_id"]))) {
+    return res.status(400).json({ error: "Invalid assignment fields" });
+  }
+  const staffId = requiredAcademicId(body.staff_id);
+  const classId = requiredAcademicId(body.class_id);
+  const hasSubject = body.subject_id !== undefined && body.subject_id !== null && body.subject_id !== "";
+  const subjectId = hasSubject ? requiredAcademicId(body.subject_id) : null;
+  if (!staffId || !classId || (hasSubject && !subjectId)) {
+    return res.status(400).json({ error: "Teacher and class are required; subject must be a valid id" });
+  }
+  try {
+    const school = tenantIdSql(req);
+    const { rows } = await pool.query(
+      `INSERT INTO teaching_assignments (school_id, staff_id, class_id, subject_id)
+       SELECT ${school}, $1, $2, $3
+       WHERE EXISTS (SELECT 1 FROM staff WHERE id = $1 AND school_id = ${school} AND role = 'teacher')
+         AND EXISTS (SELECT 1 FROM classes WHERE id = $2 AND school_id = ${school})
+         AND ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM subjects WHERE id = $3 AND school_id = ${school}))
+       RETURNING id, staff_id, class_id, subject_id`,
+      [staffId, classId, subjectId]
+    );
+    if (!rows.length) return res.status(404).json({ error: "Teacher, class or subject not found (only staff with the teacher role can be assigned)" });
+    return res.status(201).json({ assignment: rows[0] });
+  } catch (err) {
+    if (err.code === "23505") return res.status(409).json({ error: "That assignment already exists" });
+    return handleAcademicError(res, err, "Failed to save assignment");
+  }
+});
+
+app.delete("/api/dashboard/teaching-assignments/:id", async (req, res) => {
+  const id = requiredAcademicId(req.params.id);
+  if (!id) return res.status(400).json({ error: "Invalid assignment id" });
+  try {
+    const { rowCount } = await pool.query(
+      `DELETE FROM teaching_assignments WHERE id = $1 AND school_id = ${tenantIdSql(req)}`, [id]
+    );
+    if (!rowCount) return res.status(404).json({ error: "Assignment not found" });
+    return res.json({ ok: true });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to remove assignment");
+  }
+});
+
+async function skillsStudent(req, res, studentId) {
+  const { rows } = await pool.query(
+    `SELECT id, first_name, last_name, current_class_id FROM students WHERE id = $1 AND school_id = ${tenantIdSql(req)}`,
+    [studentId]
+  );
+  if (!rows.length) { res.status(404).json({ error: "Student not found" }); return null; }
+  const scope = await teacherScope(req);
+  if (scope && !scope.isFormTeacher(rows[0].current_class_id)) { notAssigned(res); return null; }
+  return rows[0];
+}
+
+app.get("/api/dashboard/skills", async (req, res) => {
+  const studentId = requiredAcademicId(req.query.student_id);
+  const sessionId = requiredAcademicId(req.query.session_id);
+  if (!studentId || !sessionId) return res.status(400).json({ error: "student_id and session_id are required" });
+  try {
+    if (!(await skillsStudent(req, res, studentId))) return;
+    const school = tenantIdSql(req);
+    const [ratings, note] = await Promise.all([
+      pool.query(
+        `SELECT domain, trait, rating FROM student_skill_records
+         WHERE school_id = ${school} AND student_id = $1 AND session_id = $2`, [studentId, sessionId]),
+      pool.query(
+        `SELECT strengths FROM student_term_notes
+         WHERE school_id = ${school} AND student_id = $1 AND session_id = $2`, [studentId, sessionId]),
+    ]);
+    return res.json({ ratings: ratings.rows, strengths: note.rows[0]?.strengths || "", traits: teaching.TRAITS });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to load skills records");
+  }
+});
+
+app.post("/api/dashboard/skills", async (req, res) => {
+  const body = req.body;
+  if (!isObjectBody(body) || hasUnexpectedFields(body, new Set(["student_id", "session_id", "ratings", "strengths"]))) {
+    return res.status(400).json({ error: "Invalid skills fields" });
+  }
+  const studentId = requiredAcademicId(body.student_id);
+  const sessionId = requiredAcademicId(body.session_id);
+  if (!studentId || !sessionId) return res.status(400).json({ error: "student_id and session_id are required" });
+  const strengths = body.strengths === undefined ? null : String(body.strengths).trim().slice(0, 1000);
+  const entries = [];
+  if (body.ratings !== undefined) {
+    if (!isObjectBody(body.ratings)) return res.status(400).json({ error: "ratings must be an object" });
+    for (const [domain, traits] of Object.entries(body.ratings)) {
+      if (!teaching.TRAITS[domain] || !isObjectBody(traits)) return res.status(400).json({ error: "Unknown skills area" });
+      for (const [trait, rating] of Object.entries(traits)) {
+        const value = Number(rating);
+        if (!teaching.TRAITS[domain].includes(trait)) return res.status(400).json({ error: `Unknown trait: ${trait}` });
+        if (!Number.isInteger(value) || value < 1 || value > 5) return res.status(400).json({ error: "Ratings must be whole numbers from 1 to 5" });
+        entries.push([domain, trait, value]);
+      }
+    }
+  }
+  const client = await pool.connect();
+  try {
+    if (!(await skillsStudent(req, res, studentId))) return;
+    const school = tenantIdSql(req);
+    const sessionCheck = await client.query(
+      `SELECT 1 FROM academic_sessions WHERE id = $1 AND school_id = ${school}`, [sessionId]);
+    if (!sessionCheck.rows.length) return res.status(404).json({ error: "Academic session not found" });
+    await client.query("BEGIN");
+    for (const [domain, trait, rating] of entries) {
+      await client.query(
+        `INSERT INTO student_skill_records (school_id, student_id, session_id, domain, trait, rating, recorded_by_staff_id)
+         VALUES (${school}, $1, $2, $3, $4, $5, $6)
+         ON CONFLICT (school_id, student_id, session_id, domain, trait)
+         DO UPDATE SET rating = EXCLUDED.rating, recorded_by_staff_id = EXCLUDED.recorded_by_staff_id, updated_at = NOW()`,
+        [studentId, sessionId, domain, trait, rating, req.actor.staffId]
+      );
+    }
+    if (strengths !== null) {
+      await client.query(
+        `INSERT INTO student_term_notes (school_id, student_id, session_id, strengths, recorded_by_staff_id)
+         VALUES (${school}, $1, $2, $3, $4)
+         ON CONFLICT (school_id, student_id, session_id)
+         DO UPDATE SET strengths = EXCLUDED.strengths, recorded_by_staff_id = EXCLUDED.recorded_by_staff_id, updated_at = NOW()`,
+        [studentId, sessionId, strengths, req.actor.staffId]
+      );
+    }
+    await client.query("COMMIT");
+    return res.json({ ok: true, saved: entries.length });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    return handleAcademicError(res, err, "Failed to save skills records");
+  } finally {
+    client.release();
+  }
+});
+
+app.get("/api/dashboard/assessments", async (req, res) => {
+  try {
+    const scope = await teacherScope(req);
+    const { rows } = await pool.query(
+      `SELECT a.id, a.class_id, c.name AS class_name, a.subject_id, sub.name AS subject_name,
+              a.session_id, ses.session_name, ses.term, a.created_by_staff_id,
+              a.title, a.type, a.max_score, a.created_at
+       FROM assessments a
+       JOIN classes c ON c.id = a.class_id AND c.school_id = a.school_id
+       JOIN subjects sub ON sub.id = a.subject_id AND sub.school_id = a.school_id
+       JOIN academic_sessions ses ON ses.id = a.session_id AND ses.school_id = a.school_id
+       WHERE a.school_id = ${tenantIdSql(req)}${teacherAssessmentFilter(scope, "a.class_id", "a.subject_id")}
+       ORDER BY a.created_at DESC, a.id DESC`
+    );
+    return res.json({ assessments: rows });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to load assessments");
+  }
+});
+
+app.post("/api/dashboard/assessments", async (req, res) => {
+  const body = req.body;
+  const fields = new Set(["class_id", "subject_id", "session_id", "created_by_staff_id", "title", "type", "max_score"]);
+  if (!isObjectBody(body) || hasUnexpectedFields(body, fields)) {
+    return res.status(400).json({ error: "Invalid assessment fields" });
+  }
+  const classId = requiredAcademicId(body.class_id);
+  const subjectId = requiredAcademicId(body.subject_id);
+  const sessionId = requiredAcademicId(body.session_id);
+  const createdByStaffId = requiredAcademicId(body.created_by_staff_id);
+  const title = requiredProfileText(body.title);
+  const type = requiredProfileText(body.type);
+  const maxScore = validAcademicScore(body.max_score);
+  if (
+    !classId || !subjectId || !sessionId || !createdByStaffId ||
+    !title || !ASSESSMENT_TYPES.has(type) || maxScore === null || maxScore <= 0
+  ) {
+    return res.status(400).json({ error: "Assessment references, title, type, and positive max_score are required" });
+  }
+
+  try {
+    const scope = await teacherScope(req);
+    if (scope && !scope.canTeach(classId, subjectId)) return notAssigned(res);
+    const { rows } = await pool.query(
+      `INSERT INTO assessments
+        (class_id, subject_id, session_id, created_by_staff_id, title, type, max_score, school_id)
+       SELECT $1, $2, $3, $4, $5, $6, $7, ${tenantIdSql(req)}
+       WHERE EXISTS (SELECT 1 FROM classes WHERE id = $1 AND school_id = ${tenantIdSql(req)})
+         AND EXISTS (SELECT 1 FROM subjects WHERE id = $2 AND school_id = ${tenantIdSql(req)})
+         AND EXISTS (SELECT 1 FROM academic_sessions WHERE id = $3 AND school_id = ${tenantIdSql(req)})
+         AND EXISTS (SELECT 1 FROM staff WHERE id = $4 AND school_id = ${tenantIdSql(req)})
+       RETURNING *`,
+      [classId, subjectId, sessionId, createdByStaffId, title, type, maxScore]
+    );
+    if (!rows.length) return res.status(404).json({ error: "One or more assessment references were not found" });
+    return res.status(201).json({ assessment: rows[0] });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to create assessment");
+  }
+});
+
+app.get("/api/dashboard/scores", async (req, res) => {
+  const conditions = [];
+  const values = [];
+  for (const [parameter, column] of [["assessment_id", "ss.assessment_id"], ["student_id", "ss.student_id"]]) {
+    if (req.query[parameter] === undefined) continue;
+    const id = requiredAcademicId(req.query[parameter]);
+    if (!id) return res.status(400).json({ error: `${parameter} must be a positive id` });
+    values.push(id);
+    conditions.push(`${column} = $${values.length}`);
+  }
+  conditions.push(`ss.school_id = ${tenantIdSql(req)}`);
+  try {
+    const scope = await teacherScope(req);
+    const where = `WHERE ${conditions.join(" AND ")}${teacherAssessmentFilter(scope, "a.class_id", "a.subject_id")}`;
+    const { rows } = await pool.query(
+      `SELECT ss.*, st.admission_number, st.first_name, st.last_name,
+              a.title AS assessment_title, a.type AS assessment_type, a.max_score
+       FROM student_scores ss
+       JOIN students st ON st.id = ss.student_id AND st.school_id = ss.school_id
+       JOIN assessments a ON a.id = ss.assessment_id AND a.school_id = ss.school_id
+       ${where}
+       ORDER BY ss.created_at DESC, ss.id DESC`,
+      values
+    );
+    return res.json({ scores: rows });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to load scores");
+  }
+});
+
+app.post("/api/dashboard/scores", async (req, res) => {
+  const body = req.body;
+  const fields = new Set(["assessment_id", "student_id", "score", "remark", "recorded_by_staff_id"]);
+  if (!isObjectBody(body) || hasUnexpectedFields(body, fields)) {
+    return res.status(400).json({ error: "Invalid score fields" });
+  }
+  const assessmentId = requiredAcademicId(body.assessment_id);
+  const studentId = requiredAcademicId(body.student_id);
+  const recordedByStaffId = requiredAcademicId(body.recorded_by_staff_id);
+  const score = validAcademicScore(body.score);
+  const remark = optionalProfileText(body.remark);
+  if (
+    !assessmentId || !studentId || !recordedByStaffId ||
+    score === null || score < 0 || !remark.valid
+  ) {
+    return res.status(400).json({ error: "Assessment, student, staff, and a non-negative score are required" });
+  }
+
+  try {
+    const [assessmentResult, studentResult] = await Promise.all([
+      pool.query(`SELECT id, class_id, subject_id, max_score FROM assessments WHERE id = $1 AND school_id = ${tenantIdSql(req)}`, [assessmentId]),
+      pool.query(`SELECT id, current_class_id FROM students WHERE id = $1 AND school_id = ${tenantIdSql(req)}`, [studentId]),
+    ]);
+    if (!assessmentResult.rows.length) return res.status(404).json({ error: "Assessment not found" });
+    if (!studentResult.rows.length) return res.status(404).json({ error: "Student not found" });
+    const assessment = assessmentResult.rows[0];
+    const student = studentResult.rows[0];
+    const scope = await teacherScope(req);
+    if (scope && !scope.canTeach(assessment.class_id, assessment.subject_id)) return notAssigned(res);
+    if (Number(student.current_class_id) !== Number(assessment.class_id)) {
+      return res.status(400).json({ error: "Student is not assigned to the assessment class" });
+    }
+    if (score > Number(assessment.max_score)) {
+      return res.status(400).json({ error: "Score cannot exceed the assessment max_score" });
+    }
+
+    const { rows } = await pool.query(
+      `INSERT INTO student_scores (assessment_id, student_id, score, remark, recorded_by_staff_id, school_id)
+       SELECT $1, $2, $3, $4, $5, ${tenantIdSql(req)}
+       WHERE EXISTS (SELECT 1 FROM staff WHERE id = $5 AND school_id = ${tenantIdSql(req)})
+       ON CONFLICT (assessment_id, student_id)
+       DO UPDATE SET score = EXCLUDED.score,
+                     remark = EXCLUDED.remark,
+                     recorded_by_staff_id = EXCLUDED.recorded_by_staff_id,
+                     updated_at = NOW()
+       RETURNING *`,
+      [assessmentId, studentId, score, remark.value, recordedByStaffId]
+    );
+    if (!rows.length) return res.status(404).json({ error: "Recording staff member not found" });
+    return res.status(200).json({ score: rows[0] });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to record score");
+  }
+});
+
+app.get("/api/dashboard/students/:id/results", async (req, res) => {
+  const studentId = requiredAcademicId(req.params.id);
+  if (!studentId) return res.status(400).json({ error: "Invalid student id" });
+  let sessionId = null;
+  if (req.query.session_id !== undefined) {
+    sessionId = requiredAcademicId(req.query.session_id);
+    if (!sessionId) return res.status(400).json({ error: "session_id must be a positive id" });
+  }
+
+  try {
+    const studentResult = await pool.query(
+      `SELECT id, admission_number, first_name, last_name, current_class_id
+       FROM students WHERE id = $1 AND school_id = ${tenantIdSql(req)}`,
+      [studentId]
+    );
+    if (!studentResult.rows.length) return res.status(404).json({ error: "Student not found" });
+    const scope = await teacherScope(req);
+    if (scope && !scope.isFormTeacher(studentResult.rows[0].current_class_id)) return notAssigned(res);
+    const values = [studentId];
+    const sessionCondition = sessionId ? " AND a.session_id = $2" : "";
+    if (sessionId) values.push(sessionId);
+    const { rows } = await pool.query(
+      `SELECT ss.id AS student_score_id, ss.assessment_id, a.title AS assessment_title,
+              a.type AS assessment_type, a.max_score, ss.score, ss.remark, ss.created_at,
+              sub.id AS subject_id, sub.name AS subject_name, sub.code AS subject_code,
+              ses.id AS session_id, ses.session_name, ses.term
+       FROM student_scores ss
+       JOIN assessments a ON a.id = ss.assessment_id AND a.school_id = ss.school_id
+       JOIN subjects sub ON sub.id = a.subject_id AND sub.school_id = a.school_id
+       JOIN academic_sessions ses ON ses.id = a.session_id AND ses.school_id = a.school_id
+       WHERE ss.student_id = $1 AND ss.school_id = ${tenantIdSql(req)}${sessionCondition}
+       ORDER BY ses.created_at DESC, sub.name, a.created_at, a.id`,
+      values
+    );
+    let totalScore = 0;
+    let totalMaxScore = 0;
+    const results = rows.map((row) => {
+      const score = Number(row.score);
+      const maxScore = Number(row.max_score);
+      totalScore += score;
+      totalMaxScore += maxScore;
+      return {
+        ...row,
+        percentage: Number(((score / maxScore) * 100).toFixed(2)),
+      };
+    });
+    return res.json({
+      student: studentResult.rows[0],
+      results,
+      summary: {
+        assessment_count: results.length,
+        total_score: Number(totalScore.toFixed(2)),
+        total_max_score: Number(totalMaxScore.toFixed(2)),
+        percentage: totalMaxScore ? Number(((totalScore / totalMaxScore) * 100).toFixed(2)) : 0,
+      },
+    });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to load student results");
+  }
+});
+
+app.get("/api/dashboard/questions", async (req, res) => {
+  try {
+    const scope = await teacherScope(req);
+    const { rows } = await pool.query(
+      `SELECT q.*, c.name AS class_name, sub.name AS subject_name, ses.session_name, ses.term
+       FROM question_bank q
+       JOIN classes c ON c.id = q.class_id AND c.school_id = q.school_id
+       JOIN subjects sub ON sub.id = q.subject_id AND sub.school_id = q.school_id
+       JOIN academic_sessions ses ON ses.id = q.session_id AND ses.school_id = q.school_id
+       WHERE q.school_id = ${tenantIdSql(req)}${teacherAssessmentFilter(scope, "q.class_id", "q.subject_id")}
+       ORDER BY q.created_at DESC, q.id DESC`
+    );
+    return res.json({ questions: rows });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to load questions");
+  }
+});
+
+app.post("/api/dashboard/questions", async (req, res) => {
+  const body = req.body;
+  const fields = new Set([
+    "class_id", "subject_id", "session_id", "assessment_type",
+    "question_text", "options_json", "correct_answer", "created_by_staff_id",
+  ]);
+  if (!isObjectBody(body) || hasUnexpectedFields(body, fields)) {
+    return res.status(400).json({ error: "Invalid question fields" });
+  }
+  const classId = requiredAcademicId(body.class_id);
+  const subjectId = requiredAcademicId(body.subject_id);
+  const sessionId = requiredAcademicId(body.session_id);
+  const createdByStaffId = requiredAcademicId(body.created_by_staff_id);
+  const assessmentType = requiredProfileText(body.assessment_type);
+  const questionText = requiredProfileText(body.question_text);
+  const correctAnswer = requiredProfileText(body.correct_answer);
+  const options = body.options_json === undefined ? [] : body.options_json;
+  if (
+    !classId || !subjectId || !sessionId || !createdByStaffId ||
+    !ASSESSMENT_TYPES.has(assessmentType) || !questionText || !correctAnswer ||
+    !Array.isArray(options) || !options.every((option) => typeof option === "string" && option.trim())
+  ) {
+    return res.status(400).json({ error: "Question references, type, text, answer, and valid options are required" });
+  }
+
+  try {
+    const scope = await teacherScope(req);
+    if (scope && !scope.canTeach(classId, subjectId)) return notAssigned(res);
+    const { rows } = await pool.query(
+      `INSERT INTO question_bank
+        (class_id, subject_id, session_id, assessment_type, question_text, options_json, correct_answer, created_by_staff_id, school_id)
+       SELECT $1, $2, $3, $4, $5, $6::jsonb, $7, $8, ${tenantIdSql(req)}
+       WHERE EXISTS (SELECT 1 FROM classes WHERE id = $1 AND school_id = ${tenantIdSql(req)})
+         AND EXISTS (SELECT 1 FROM subjects WHERE id = $2 AND school_id = ${tenantIdSql(req)})
+         AND EXISTS (SELECT 1 FROM academic_sessions WHERE id = $3 AND school_id = ${tenantIdSql(req)})
+         AND EXISTS (SELECT 1 FROM staff WHERE id = $8 AND school_id = ${tenantIdSql(req)})
+       RETURNING *`,
+      [classId, subjectId, sessionId, assessmentType, questionText, JSON.stringify(options), correctAnswer, createdByStaffId]
+    );
+    if (!rows.length) return res.status(404).json({ error: "One or more question references were not found" });
+    return res.status(201).json({ question: rows[0] });
+  } catch (err) {
+    return handleAcademicError(res, err, "Failed to create question");
+  }
+});
+
+function parseReportingDate(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value ? null : value;
+}
+
+function getReportingFilters(query) {
+  const sessionId = query.session_id === undefined ? null : requiredAcademicId(query.session_id);
+  const from = query.from === undefined ? null : parseReportingDate(query.from);
+  const to = query.to === undefined ? null : parseReportingDate(query.to);
+  if (query.session_id !== undefined && sessionId === null) return { error: "session_id must be a positive id" };
+  if (query.from !== undefined && from === null) return { error: "from must be a valid YYYY-MM-DD date" };
+  if (query.to !== undefined && to === null) return { error: "to must be a valid YYYY-MM-DD date" };
+  if (from && to && from > to) return { error: "from must be on or before to" };
+  return { filters: { session_id: sessionId, from, to } };
+}
+
+function appendReportDateFilters(column, filters, values, conditions) {
+  if (filters.from) {
+    values.push(filters.from);
+    conditions.push(`${column} >= ($${values.length}::date::timestamp AT TIME ZONE 'UTC')`);
+  }
+  if (filters.to) {
+    values.push(filters.to);
+    conditions.push(`${column} < (($${values.length}::date + INTERVAL '1 day') AT TIME ZONE 'UTC')`);
+  }
+}
+
+function csvCell(value) {
+  let text = value === null || value === undefined ? "" : String(value);
+  if (/^[\t\r ]*[=+\-@]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function toCsv(rows) {
+  return rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
+function overviewCsvRows(report) {
+  const rows = [["section", "metric", "dimension", "value"]];
+  const add = (section, metric, dimension, value) => rows.push([section, metric, dimension || "", value ?? ""]);
+  add("students", "total", "", report.students.total);
+  add("students", "active", "", report.students.active);
+  for (const item of report.students.by_class) {
+    add("students", "by_class", `${item.level || ""} ${item.name}`.trim(), `total=${item.total}; active=${item.active}`);
+  }
+  add("staff", "by_role", "total", report.staff.total);
+  for (const item of report.staff.by_role) add("staff", "by_role", item.role, `total=${item.total}; active=${item.active}`);
+  add("payments", "ticket_count", "", report.payments.ticket_count);
+  for (const item of report.payments.total_amount_by_currency) {
+    add("payments", "total_amount", item.currency, `${item.count} tickets; ${item.amount}`);
+  }
+  for (const [status, count] of Object.entries(report.payments.by_status)) add("payments", "status", status, count);
+  add("ledger", "entry_count", "", report.ledger.entry_count);
+  for (const item of report.ledger.total_amount_by_currency) {
+    add("ledger", "total_amount", item.currency, `${item.count} entries; ${item.amount}`);
+  }
+  add("store", "issuance_count_in_period", "", report.store.issuance_count);
+  add("store", "quantity_issued_in_period", "", report.store.quantity_issued_in_period);
+  for (const [status, count] of Object.entries(report.store.ledger_items_by_status)) add("store", "ledger_item_status", status, count);
+  add("receipts", "dispatch_count", "", report.receipts.dispatch_count);
+  for (const [status, count] of Object.entries(report.receipts.by_status)) add("receipts", "status", status, count);
+  add("receipts", "dry_run_count", "", report.receipts.dry_run_count);
+  add("receipts", "provider_attempt_count", "", report.receipts.provider_attempt_count);
+  add("academics", "subject_count", "", report.academics.subject_count);
+  add("academics", "assessment_count", "", report.academics.assessment_count);
+  add("academics", "recorded_score_count", "", report.academics.recorded_score_count);
+  add("academics", "average_score_percentage", "", report.academics.average_score_percentage);
+  add("academics", "weighted_score_percentage", "", report.academics.weighted_score_percentage);
+  return rows;
+}
+
+function reconciliationCsvRows(report) {
+  const rows = [[
+    "flag_type", "record_type", "record_id", "related_id", "reference",
+    "student_id", "recorded_by_staff_id", "details",
+  ]];
+  for (const row of report.flags.tickets_missing_receipt_dispatches) {
+    rows.push([
+      "ticket_missing_receipt_dispatch", "payment_ticket", row.ticket_id, "",
+      row.payment_reference, "", "", `created_at=${row.created_at}; status=${row.status}`,
+    ]);
+  }
+  for (const row of report.flags.ledger_rows_missing_links) {
+    rows.push([
+      "ledger_missing_link", "ledger_entry", row.id, row.payment_reference,
+      row.receipt_reference, row.student_id, row.recorded_by_staff_id,
+      `student_id_missing=${row.student_id === null}; recorded_by_staff_id_missing=${row.recorded_by_staff_id === null}`,
+    ]);
+  }
+  for (const row of report.flags.store_issuance_rows_missing_links) {
+    rows.push([
+      "store_issuance_missing_link", "store_issuance", row.id, row.ledger_entry_id,
+      row.item_name, row.student_id, row.recorded_by_staff_id,
+      `student_id_missing=${row.student_id === null}; recorded_by_staff_id_missing=${row.recorded_by_staff_id === null}`,
+    ]);
+  }
+  for (const row of report.flags.students_missing_active_assessment_scores) {
+    rows.push([
+      "active_assessment_score_missing", "student_assessment", row.student_id, row.assessment_id,
+      row.admission_number, row.student_id, "", `${row.first_name} ${row.last_name}; ${row.assessment_title}; ${row.session_name} ${row.term}`,
+    ]);
+  }
+  return rows;
+}
+
+function handleReportingError(res, error, action) {
+  console.error(`${action} failed`, { code: error.code || "unknown" });
+  return res.status(500).json({ error: action });
+}
+
+app.get("/api/dashboard/overview", async (req, res) => {
+  const parsedFilters = getReportingFilters(req.query);
+  if (parsedFilters.error) return res.status(400).json({ error: parsedFilters.error });
+  const filters = parsedFilters.filters;
+  const format = req.query.format || "json";
+  if (format !== "json" && format !== "csv") return res.status(400).json({ error: "format must be json or csv" });
+
+  const ticketValues = [];
+  const ticketConditions = [`t.school_id = ${tenantIdSql(req)}`];
+  const ledgerValues = [];
+  const ledgerConditions = [`le.school_id = ${tenantIdSql(req)}`];
+  const issuanceValues = [];
+  const issuanceConditions = [`si.school_id = ${tenantIdSql(req)}`];
+  const storeItemValues = [];
+  const storeItemConditions = [`le.school_id = ${tenantIdSql(req)}`];
+  const receiptValues = [];
+  const receiptConditions = [`rd.school_id = ${tenantIdSql(req)}`];
+  const subjectValues = [];
+  const subjectConditions = [`school_id = ${tenantIdSql(req)}`];
+  const assessmentValues = [];
+  const assessmentConditions = [`a.school_id = ${tenantIdSql(req)}`];
+  const scoreValues = [];
+  const scoreConditions = [`ss.school_id = ${tenantIdSql(req)}`];
+  appendReportDateFilters("t.created_at", filters, ticketValues, ticketConditions);
+  appendReportDateFilters("le.created_at", filters, ledgerValues, ledgerConditions);
+  appendReportDateFilters("si.issued_at", filters, issuanceValues, issuanceConditions);
+  appendReportDateFilters("le.created_at", filters, storeItemValues, storeItemConditions);
+  appendReportDateFilters("rd.created_at", filters, receiptValues, receiptConditions);
+  appendReportDateFilters("created_at", filters, subjectValues, subjectConditions);
+  appendReportDateFilters("a.created_at", filters, assessmentValues, assessmentConditions);
+  appendReportDateFilters("ss.created_at", filters, scoreValues, scoreConditions);
+  if (filters.session_id !== null) {
+    assessmentValues.push(filters.session_id);
+    assessmentConditions.push(`a.session_id = $${assessmentValues.length}`);
+    scoreValues.push(filters.session_id);
+    scoreConditions.push(`a.session_id = $${scoreValues.length}`);
+  }
+  const whereClause = (conditions) => conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+
+  try {
+    const [
+      studentTotalsResult,
+      studentsByClassResult,
+      staffByRoleResult,
+      paymentsResult,
+      ledgerResult,
+      storeItemsResult,
+      issuancesResult,
+      receiptsResult,
+      subjectsResult,
+      assessmentsResult,
+      scoresResult,
+    ] = await Promise.all([
+      pool.query(
+        `SELECT COUNT(*)::bigint AS total,
+                COUNT(*) FILTER (WHERE status = 'active')::bigint AS active
+         FROM students
+         WHERE school_id = ${tenantIdSql(req)}`
+      ),
+      pool.query(
+        `SELECT c.id AS class_id, c.name, c.level, c.section,
+                COUNT(s.id)::bigint AS total,
+                COUNT(s.id) FILTER (WHERE s.status = 'active')::bigint AS active
+         FROM classes c
+         LEFT JOIN students s ON s.current_class_id = c.id AND s.school_id = c.school_id
+         WHERE c.school_id = ${tenantIdSql(req)}
+         GROUP BY c.id, c.name, c.level, c.section
+         UNION ALL
+         SELECT NULL::bigint AS class_id, 'Unassigned'::text AS name, NULL::text AS level, NULL::text AS section,
+                COUNT(*)::bigint AS total,
+                COUNT(*) FILTER (WHERE status = 'active')::bigint AS active
+         FROM students
+         WHERE school_id = ${tenantIdSql(req)} AND current_class_id IS NULL
+         HAVING COUNT(*) > 0
+         ORDER BY level NULLS LAST, name, section NULLS FIRST`
+      ),
+      pool.query(
+        `SELECT role, COUNT(*)::bigint AS total,
+                COUNT(*) FILTER (WHERE status = 'active')::bigint AS active
+         FROM staff
+         WHERE school_id = ${tenantIdSql(req)}
+         GROUP BY role
+         ORDER BY role`
+      ),
+      pool.query(
+        `WITH grouped AS (
+           SELECT currency, status, COUNT(*)::bigint AS status_count, SUM(amount_paid) AS status_amount
+           FROM payment_tickets t
+           ${whereClause(ticketConditions)}
+           GROUP BY currency, status
+         )
+         SELECT currency, status, status_count, status_amount,
+                SUM(status_count) OVER (PARTITION BY currency) AS currency_count,
+                SUM(status_amount) OVER (PARTITION BY currency) AS currency_total
+         FROM grouped
+         ORDER BY currency, status`,
+        ticketValues
+      ),
+      pool.query(
+        `SELECT currency, COUNT(*)::bigint AS entry_count,
+                COALESCE(SUM(amount), 0)::text AS total_amount
+         FROM ledger_entries le
+         ${whereClause(ledgerConditions)}
+         GROUP BY currency
+         ORDER BY currency`,
+        ledgerValues
+      ),
+      pool.query(
+        `WITH ledger_items AS (
+           SELECT le.id, le.quantity, COALESCE(SUM(si.issued_quantity), 0) AS issued_quantity
+           FROM ledger_entries le
+           LEFT JOIN store_issuances si ON si.ledger_entry_id = le.id AND si.school_id = le.school_id
+           ${whereClause(storeItemConditions)}
+           GROUP BY le.id, le.quantity
+         )
+         SELECT COUNT(*)::bigint AS item_count,
+                COUNT(*) FILTER (WHERE issued_quantity = 0)::bigint AS pending,
+                COUNT(*) FILTER (WHERE issued_quantity > 0 AND issued_quantity < quantity)::bigint AS partial,
+                COUNT(*) FILTER (WHERE issued_quantity >= quantity)::bigint AS issued,
+                COALESCE(SUM(quantity), 0)::text AS quantity_sold,
+                COALESCE(SUM(issued_quantity), 0)::text AS quantity_issued
+         FROM ledger_items`,
+        storeItemValues
+      ),
+      pool.query(
+        `SELECT COUNT(*)::bigint AS issuance_count,
+                COALESCE(SUM(issued_quantity), 0)::text AS quantity_issued
+         FROM store_issuances si
+         ${whereClause(issuanceConditions)}`,
+        issuanceValues
+      ),
+      pool.query(
+        `SELECT channel, status, COUNT(*)::bigint AS dispatch_count,
+                COUNT(*) FILTER (WHERE COALESCE(error_message, '') LIKE 'Dry run:%')::bigint AS dry_run_count,
+                COUNT(*) FILTER (WHERE COALESCE(error_message, '') NOT LIKE 'Dry run:%')::bigint AS provider_attempt_count
+         FROM receipt_dispatches rd
+         ${whereClause(receiptConditions)}
+         GROUP BY channel, status
+         ORDER BY channel, status`,
+        receiptValues
+      ),
+      pool.query(
+        `SELECT COUNT(*)::bigint AS subject_count
+         FROM subjects
+         ${whereClause(subjectConditions)}`,
+        subjectValues
+      ),
+      pool.query(
+        `SELECT type, COUNT(*)::bigint AS assessment_count
+         FROM assessments a
+         ${whereClause(assessmentConditions)}
+         GROUP BY type
+         ORDER BY type`,
+        assessmentValues
+      ),
+      pool.query(
+        `SELECT COUNT(*)::bigint AS recorded_score_count,
+                COALESCE(ROUND(AVG((ss.score / a.max_score) * 100), 2), 0)::float8 AS average_score_percentage,
+                COALESCE(ROUND(SUM(ss.score) / NULLIF(SUM(a.max_score), 0) * 100, 2), 0)::float8 AS weighted_score_percentage,
+                COALESCE(SUM(ss.score), 0)::text AS total_score,
+                COALESCE(SUM(a.max_score), 0)::text AS total_possible_score
+         FROM student_scores ss
+         JOIN assessments a ON a.id = ss.assessment_id AND a.school_id = ss.school_id
+         ${whereClause(scoreConditions)}`,
+        scoreValues
+      ),
+    ]);
+
+    const paymentGroups = paymentsResult.rows;
+    const paymentCurrencies = new Map();
+    const paymentStatuses = {};
+    for (const row of paymentGroups) {
+      if (!paymentCurrencies.has(row.currency)) {
+        paymentCurrencies.set(row.currency, {
+          currency: row.currency,
+          count: Number(row.currency_count),
+          amount: String(row.currency_total || "0"),
+        });
+      }
+      paymentStatuses[row.status] = (paymentStatuses[row.status] || 0) + Number(row.status_count);
+    }
+    const ledgerCurrencies = ledgerResult.rows.map((row) => ({
+      currency: row.currency,
+      count: Number(row.entry_count),
+      amount: String(row.total_amount),
+    }));
+    const staffRoleCounts = new Map(staffByRoleResult.rows.map((row) => [row.role, row]));
+    const staffByRole = [...STAFF_ROLES].sort().map((role) => {
+      const row = staffRoleCounts.get(role);
+      return {
+        role,
+        total: Number(row?.total || 0),
+        active: Number(row?.active || 0),
+      };
+    });
+    const receiptByStatus = { pending: 0, sent: 0, failed: 0 };
+    const receiptsByChannel = {};
+    let dryRunCount = 0;
+    let providerAttemptCount = 0;
+    for (const row of receiptsResult.rows) {
+      const count = Number(row.dispatch_count);
+      receiptByStatus[row.status] = (receiptByStatus[row.status] || 0) + count;
+      dryRunCount += Number(row.dry_run_count);
+      providerAttemptCount += Number(row.provider_attempt_count);
+      receiptsByChannel[row.channel] = (receiptsByChannel[row.channel] || 0) + count;
+    }
+    const assessmentCounts = { ca: 0, test: 0, exam: 0 };
+    for (const row of assessmentsResult.rows) assessmentCounts[row.type] = Number(row.assessment_count);
+    const storeItems = storeItemsResult.rows[0] || {};
+    const issuanceTotals = issuancesResult.rows[0] || {};
+    const scoreTotals = scoresResult.rows[0] || {};
+    const report = {
+      filters,
+      students: {
+        total: Number(studentTotalsResult.rows[0]?.total || 0),
+        active: Number(studentTotalsResult.rows[0]?.active || 0),
+        by_class: studentsByClassResult.rows.map((row) => ({
+          class_id: row.class_id === null ? null : Number(row.class_id),
+          name: row.name,
+          level: row.level,
+          section: row.section,
+          total: Number(row.total),
+          active: Number(row.active),
+        })),
+      },
+      staff: {
+        total: staffByRole.reduce((total, row) => total + row.total, 0),
+        by_role: staffByRole,
+      },
+      payments: {
+        ticket_count: paymentGroups.reduce((total, row) => total + Number(row.status_count), 0),
+        total_amount_by_currency: [...paymentCurrencies.values()],
+        by_status: paymentStatuses,
+      },
+      ledger: {
+        entry_count: ledgerCurrencies.reduce((total, row) => total + row.count, 0),
+        total_amount_by_currency: ledgerCurrencies,
+      },
+      store: {
+        issuance_count: Number(issuanceTotals.issuance_count || 0),
+        quantity_issued_in_period: String(issuanceTotals.quantity_issued || "0"),
+        ledger_item_count: Number(storeItems.item_count || 0),
+        quantity_sold: String(storeItems.quantity_sold || "0"),
+        quantity_issued_for_filtered_items: String(storeItems.quantity_issued || "0"),
+        ledger_items_by_status: {
+          pending: Number(storeItems.pending || 0),
+          partial: Number(storeItems.partial || 0),
+          issued: Number(storeItems.issued || 0),
+        },
+      },
+      receipts: {
+        dispatch_count: Object.values(receiptByStatus).reduce((total, count) => total + count, 0),
+        by_status: receiptByStatus,
+        by_channel: receiptsByChannel,
+        dry_run_count: dryRunCount,
+        provider_attempt_count: providerAttemptCount,
+      },
+      academics: {
+        subject_count: Number(subjectsResult.rows[0]?.subject_count || 0),
+        assessment_count: Object.values(assessmentCounts).reduce((total, count) => total + count, 0),
+        assessments_by_type: assessmentCounts,
+        recorded_score_count: Number(scoreTotals.recorded_score_count || 0),
+        average_score_percentage: Number(scoreTotals.average_score_percentage || 0),
+        weighted_score_percentage: Number(scoreTotals.weighted_score_percentage || 0),
+        total_score: String(scoreTotals.total_score || "0"),
+        total_possible_score: String(scoreTotals.total_possible_score || "0"),
+      },
+    };
+
+    if (format === "csv") {
+      res.type("text/csv");
+      res.attachment("edubase-overview.csv");
+      return res.send(toCsv(overviewCsvRows(report)));
+    }
+    return res.json(report);
+  } catch (err) {
+    return handleReportingError(res, err, "Failed to load dashboard overview");
+  }
+});
+
+app.get("/api/dashboard/reconciliation", async (req, res) => {
+  const format = req.query.format || "json";
+  if (format !== "json" && format !== "csv") return res.status(400).json({ error: "format must be json or csv" });
+
+  try {
+    const [
+      ticketsResult,
+      ledgerResult,
+      issuancesResult,
+      missingScoresResult,
+    ] = await Promise.all([
+      pool.query(
+        `SELECT t.id AS ticket_id, t.payment_reference, t.status, t.created_at
+         FROM payment_tickets t
+        WHERE t.school_id = ${tenantIdSql(req)} AND NOT EXISTS (
+          SELECT 1 FROM receipt_dispatches rd
+          WHERE rd.ticket_id = t.id AND rd.school_id = t.school_id
+         )
+         ORDER BY t.created_at DESC, t.id DESC`
+      ),
+      pool.query(
+        `SELECT id, payment_reference, receipt_reference, student_id, recorded_by_staff_id, created_at
+         FROM ledger_entries
+        WHERE school_id = ${tenantIdSql(req)}
+          AND (student_id IS NULL OR recorded_by_staff_id IS NULL)
+         ORDER BY created_at DESC, id DESC`
+      ),
+      pool.query(
+        `SELECT id, ledger_entry_id, item_name, student_id, recorded_by_staff_id, issued_at
+         FROM store_issuances
+        WHERE school_id = ${tenantIdSql(req)}
+          AND (student_id IS NULL OR recorded_by_staff_id IS NULL)
+         ORDER BY issued_at DESC, id DESC`
+      ),
+      pool.query(
+        `SELECT st.id AS student_id, st.admission_number, st.first_name, st.last_name,
+                a.id AS assessment_id, a.title AS assessment_title, ses.session_name, ses.term
+         FROM assessments a
+         JOIN academic_sessions ses ON ses.id = a.session_id AND ses.school_id = a.school_id AND ses.is_current = TRUE
+         JOIN students st ON st.current_class_id = a.class_id AND st.school_id = a.school_id AND st.status = 'active'
+         WHERE a.school_id = ${tenantIdSql(req)} AND NOT EXISTS (
+           SELECT 1 FROM student_scores ss
+           WHERE ss.assessment_id = a.id AND ss.student_id = st.id AND ss.school_id = a.school_id
+         )
+         ORDER BY ses.session_name, ses.term, a.title, st.last_name, st.first_name`
+      ),
+    ]);
+    const flags = {
+      tickets_missing_receipt_dispatches: ticketsResult.rows,
+      ledger_rows_missing_links: ledgerResult.rows,
+      store_issuance_rows_missing_links: issuancesResult.rows,
+      students_missing_active_assessment_scores: missingScoresResult.rows,
+    };
+    const summary = Object.fromEntries(
+      Object.entries(flags).map(([name, rows]) => [name, rows.length])
+    );
+    summary.total = Object.values(summary).reduce((total, count) => total + count, 0);
+    const report = { summary, flags };
+    if (format === "csv") {
+      res.type("text/csv");
+      res.attachment("edubase-reconciliation.csv");
+      return res.send(toCsv(reconciliationCsvRows(report)));
+    }
+    return res.json(report);
+  } catch (err) {
+    return handleReportingError(res, err, "Failed to load dashboard reconciliation");
+  }
+});
+
+app.get("/api/dashboard/events", (req, res) => {
+  res.set({
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+  });
+  res.flushHeaders?.();
+  res.write(`data: ${JSON.stringify({ refreshedAt: new Date().toISOString() })}\n\n`);
+  dashboardClients.set(res, req.schoolId);
+  req.on("close", () => dashboardClients.delete(res));
+});
+
+app.get("/api/dashboard/deliveries", async (req, res) => {
+  try {
+    await ensureWebhookDeliveryLog();
+    const { rows } = await pool.query(
+      `SELECT id, received_at, event_type, payment_reference, outcome, http_status, detail
+       FROM webhook_delivery_log
+       WHERE school_id = ${tenantIdSql(req)}
+       ORDER BY received_at DESC
+       LIMIT 100`
+    );
+    res.json({ deliveries: rows });
+  } catch (err) {
+    res.status(500).json({ error: "Failed to load webhook deliveries" });
+  }
+});
+
+async function ensureWebhookDeliveryLog() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS webhook_delivery_log (
+      id BIGSERIAL PRIMARY KEY,
+      school_id BIGINT NOT NULL REFERENCES schools(id),
+      received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      event_type TEXT,
+      payment_reference TEXT,
+      outcome TEXT NOT NULL,
+      http_status INTEGER,
+      detail TEXT
+    )
+  `);
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_webhook_delivery_log_school_received ON webhook_delivery_log (school_id, received_at DESC)");
+}
+
+async function ensureReceiptDetailsTable() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS receipt_details (
+      school_id BIGINT NOT NULL REFERENCES schools(id),
+      payment_reference TEXT PRIMARY KEY,
+      payment_date TEXT,
+      student_name TEXT,
+      parent_name TEXT,
+      student_class TEXT,
+      issued_by TEXT,
+      notes TEXT,
+      items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+      issued_at TIMESTAMPTZ,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CONSTRAINT fk_receipt_payment
+        FOREIGN KEY (payment_reference)
+        REFERENCES payment_tickets(payment_reference)
+    )
+  `);
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_receipt_details_school_issued ON receipt_details (school_id, issued_at DESC)");
+}
+
+async function requireTicket(req, res, next) {
+  const reference = String(req.params.reference || "");
+  if (!reference) return res.status(400).json({ error: "Missing payment reference" });
+  const result = await pool.query(
+    `SELECT payment_reference FROM payment_tickets
+     WHERE payment_reference = $1 AND school_id = ${tenantIdSql(req)} LIMIT 1`,
+    [reference]
+  );
+  if (result.rows.length === 0) {
+    return res.status(404).json({ error: "Payment ticket not found" });
+  }
+  return next(reference);
+}
+
+// Dashboard receipt mutations use the same admin credential as the read-only dashboard APIs.
+app.use("/api/tickets", resolveSchoolTenant);
+app.post("/api/tickets/:reference/details", auth.requireAuth, async (req, res) => {
+  try {
+    await requireTicket(req, res, async (reference) => {
+      const details = req.body || {};
+      const items = Array.isArray(details.itemsList) ? details.itemsList : [];
+      await pool.query(
+        `INSERT INTO receipt_details
+          (payment_reference, payment_date, student_name, parent_name, student_class, issued_by, notes, items_json, updated_at, school_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, NOW(), ${tenantIdSql(req)})
+         ON CONFLICT (payment_reference)
+         DO UPDATE SET
+          payment_date = EXCLUDED.payment_date,
+          student_name = EXCLUDED.student_name,
+          parent_name = EXCLUDED.parent_name,
+          student_class = EXCLUDED.student_class,
+          issued_by = EXCLUDED.issued_by,
+          notes = EXCLUDED.notes,
+          items_json = EXCLUDED.items_json,
+          updated_at = NOW()`,
+        [
+          reference,
+          details.date || null,
+          details.studentName || null,
+          details.parentName || null,
+          details.studentClass || null,
+          details.issuedBy || null,
+          details.notes || null,
+          JSON.stringify(items),
+        ]
+      );
+      return res.status(200).json({ status: "details_saved", reference });
+    });
+  } catch (err) {
+    console.error("Receipt details save failed", { code: err.code || "unknown" });
+    return res.status(500).json({ error: "Failed to save receipt details" });
+  }
+});
+
+app.post("/api/tickets/:reference/issue", auth.requireAuth, async (req, res) => {
+  try {
+    await requireTicket(req, res, async (reference) => {
+      await pool.query(
+        `INSERT INTO receipt_details (payment_reference, issued_at, updated_at, school_id)
+         VALUES ($1, NOW(), NOW(), ${tenantIdSql(req)})
+         ON CONFLICT (payment_reference)
+         DO UPDATE SET issued_at = COALESCE(receipt_details.issued_at, NOW()), updated_at = NOW()`,
+        [reference]
+      );
+      return res.status(200).json({ status: "issued", reference });
+    });
+  } catch (err) {
+    console.error("Ticket issue state update failed", { code: err.code || "unknown" });
+    return res.status(500).json({ error: "Failed to mark ticket issued" });
+  }
+});
+
+app.post("/api/dashboard/tickets/:id/resend-receipt", async (req, res) => {
+  const ticketId = String(req.params.id || "");
+  if (!/^[1-9]\d*$/.test(ticketId)) {
+    return res.status(400).json({ error: "Invalid ticket id" });
+  }
+
+  try {
+    const result = await pool.query(
+      `SELECT id, payment_reference, amount_paid, currency, payer_name, payer_email, raw_payload, created_at
+       FROM payment_tickets
+       WHERE id = $1 AND school_id = ${tenantIdSql(req)}`,
+      [ticketId]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: "Payment ticket not found" });
+    }
+
+    const dispatches = await dispatchReceiptsForTicket({ pool, ticket: result.rows[0] });
+    return res.status(200).json({ status: "receipt_dispatches_recorded", dispatches });
+  } catch (err) {
+    console.error("Receipt resend failed", { code: err.code || "unknown" });
+    return res.status(500).json({ error: "Failed to create receipt dispatches" });
+  }
+});
+
+// Protected admin endpoint to inspect recent tickets
+app.get("/admin/tickets", requirePlatformAdminKey, async (req, res) => {
+  try {
+    const { table } = await resolveTicketTable();
+    const rows = await pool.query(`SELECT * FROM "${table}" ORDER BY 1 DESC LIMIT 50`);
+    res.json({ count: rows.rows.length, tickets: rows.rows });
+  } catch (err) {
+    console.error("Admin ticket query error:", err);
+    res.status(500).json({ error: "Failed to fetch tickets" });
+  }
+});
+// Protected: the last 20 raw webhook requests that reached this server (verified or not).
+app.get("/admin/webhook-capture", requirePlatformAdminKey, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, received_at, method, path, ip, header_names, headers_seen, body_bytes, body_preview,
+              verified, reason, diagnosis
+       FROM webhook_capture ORDER BY id DESC LIMIT 20`
+    );
+    res.json({ count: rows.length, captures: rows });
+  } catch (err) {
+    res.status(500).json({ error: "No captures yet or table unavailable", code: err.code || "unknown" });
+  }
+});
+
+// Serve only the listed frontend files. Never serve the repository folder itself.
+const FRONTEND_DIR = path.join(__dirname, "..");
+for (const [route, file] of [
+  ["/", "login.html"],
+  ["/login", "login.html"],
+  ["/login.js", "login.js"],
+  ["/dashboard", "index.html"],
+  ["/index.html", "index.html"],
+  ["/script.js", "script.js"],
+  ["/styles.css", "styles.css"],
+  ["/platform", "platform.html"],
+  ["/platform.js", "platform.js"],
+  ["/platform/school", "school.html"],
+  ["/school.js", "school.js"],
+]) {
+  app.get(route, (req, res) => res.sendFile(path.join(FRONTEND_DIR, file)));
+}
+
+// Read-only ledger endpoint for the dashboard
+app.get("/api/dashboard/tickets", async (req, res) => {
+  try {
+    await ensureReceiptDetailsTable();
+    const { rows } = await pool.query(
+      `SELECT t.id, t.payment_reference, t.amount_paid, t.currency, t.payer_name,
+              t.status, t.created_at,
+              r.payment_date, r.student_name, r.parent_name, r.student_class,
+              r.issued_by, r.notes, r.items_json,
+              r.issued_at,
+              COALESCE(receipt.receipt_dispatches, '[]'::jsonb) AS receipt_dispatches
+       FROM payment_tickets t
+       LEFT JOIN receipt_details r
+         ON r.payment_reference = t.payment_reference AND r.school_id = t.school_id
+       LEFT JOIN LATERAL (
+         SELECT jsonb_agg(
+           jsonb_build_object(
+             'id', latest.id,
+             'channel', latest.channel,
+             'status', latest.status,
+             'sent_at', latest.sent_at,
+             'created_at', latest.created_at
+           )
+           ORDER BY latest.created_at DESC
+         ) AS receipt_dispatches
+         FROM (
+           SELECT DISTINCT ON (channel)
+             id, channel, status, sent_at, created_at
+           FROM receipt_dispatches
+           WHERE ticket_id = t.id AND school_id = t.school_id
+           ORDER BY channel, created_at DESC, id DESC
+         ) latest
+       ) receipt ON TRUE
+       WHERE t.school_id = ${tenantIdSql(req)}
+       ORDER BY t.created_at DESC
+       LIMIT 100`
+    );
+    res.json({ tickets: rows });
+  } catch (err) {
+    console.error("Dashboard query failed:", err);
+    res.status(500).json({ error: "Failed to load tickets" });
+  }
+});
+
+// Start server only when executed directly
+if (require.main === module) {
+  pool
+    .query("SELECT 1")
+    .then(() => ensureReceiptDetailsTable())
+    .then(() => ensureWebhookDeliveryLog())
+    .then(() => {
+      app.listen(PORT, () => {
+        console.log(`Webhook receiver running on http://localhost:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error("Failed to connect to PostgreSQL on startup:", err.message);
+      process.exit(1);
+    });
+}
+
+module.exports = app;
+module.exports.verifyMoniepointRequest = verifyMoniepointRequest;
+module.exports.extractPaymentEvent = extractPaymentEvent;
+module.exports.isPosSuccess = isPosSuccess;
+module.exports.diagnoseSignature = diagnoseSignature;
